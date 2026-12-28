@@ -95,7 +95,6 @@ class AdaptiveSegmenter:
     NOISE_FLOOR_ALPHA = 0.03
     NOISE_FLOOR_LIMIT = 3.0
     NOISE_THRESHOLD_MULTIPLIER = 1.6
-    STEADY_NOISE_MAX_MULTIPLIER = 2.25
     STEADY_NOISE_CV_LIMIT = 0.12
     STEADY_NOISE_RANGE_LIMIT = 0.30
 
@@ -154,6 +153,7 @@ class AdaptiveSegmenter:
         self._voiced_samples = 0
         self._voiced_blocks = 0
         self._quiet_samples = 0
+        self._consecutive_voiced_samples = 0
         self._voiced_rms = []
         self._captured_at = 0.0
         self._last_voiced_at = 0.0
@@ -214,6 +214,7 @@ class AdaptiveSegmenter:
         self._voiced_samples = 0
         self._voiced_blocks = 0
         self._quiet_samples = 0
+        self._consecutive_voiced_samples = 0
         self._voiced_rms = []
         self._last_voiced_at = captured_at
 
@@ -223,20 +224,21 @@ class AdaptiveSegmenter:
         self._voiced_samples = 0
         self._voiced_blocks = 0
         self._quiet_samples = 0
+        self._consecutive_voiced_samples = 0
         self._voiced_rms = []
         self._captured_at = 0.0
         self._last_voiced_at = 0.0
 
     def _is_steady_noise(self):
-        if self._voiced_samples < self._steady_noise_samples:
+        # Short pauses are common within speech. Only an uninterrupted run
+        # can be classified as steady background noise.
+        if self._consecutive_voiced_samples < self._steady_noise_samples:
             return False
         if len(self._voiced_rms) < 8:
             return False
         mean = sum(self._voiced_rms) / len(self._voiced_rms)
         if mean <= 0:
             return True
-        if mean > self.minimum_threshold * self.STEADY_NOISE_MAX_MULTIPLIER:
-            return False
         variance = sum((value - mean) ** 2 for value in self._voiced_rms) / len(
             self._voiced_rms
         )
@@ -302,11 +304,13 @@ class AdaptiveSegmenter:
         if rms >= self._threshold:
             self._voiced_blocks += 1
             self._voiced_samples += samples
+            self._consecutive_voiced_samples += samples
             self._quiet_samples = 0
             self._voiced_rms.append(rms)
             self._last_voiced_at = timestamp
         else:
             self._quiet_samples += samples
+            self._consecutive_voiced_samples = 0
 
         if self._is_steady_noise():
             self._absorb_steady_noise()
@@ -537,7 +541,7 @@ class TranscriptionPipeline:
                 continue
 
             if self._is_stopped():
-                self._dropped(task.sequence, queued=True)
+                self._dropped(task.sequence)
                 self._work.task_done()
                 continue
 
@@ -574,11 +578,11 @@ class TranscriptionPipeline:
                     self._condition.notify_all()
             self._work.task_done()
 
-    def _dropped(self, sequence, queued=False):
+    def _dropped(self, sequence):
         with self._condition:
-            self._dropped_locked(sequence, queued=queued)
+            self._dropped_locked(sequence)
 
-    def _dropped_locked(self, sequence, queued=False):
+    def _dropped_locked(self, sequence):
         if self._closed:
             return
         self.dropped_count += 1
@@ -653,6 +657,10 @@ class TranscriptionPipeline:
                 self._condition.notify_all()
 
     def close(self, timeout=0.3):
+        # A callback must signal stop and let another thread close. Returning
+        # from close inside that callback cannot guarantee its side effects end.
+        if threading.current_thread() is self._delivery_thread:
+            raise RuntimeError('close cannot be called from the delivery callback')
         if self._stop is not None and hasattr(self._stop, 'set'):
             self._stop.set()
         with self._condition:
@@ -661,6 +669,10 @@ class TranscriptionPipeline:
                 self._cancel_pending_locked()
                 self._in_flight = 0
                 self._condition.notify_all()
+        # ASR network work never holds this lock. An already-started delivery,
+        # however, must finish before close returns and the child is stopped.
+        with self._delivery_gate:
+            pass
         while True:
             try:
                 self._work.get_nowait()
@@ -760,7 +772,15 @@ class ASRClient:
             self._connections.add(connection)
         return connection
 
+    def _ensure_open(self):
+        with self._connections_lock:
+            if self._closed:
+                raise ASRError('ASR client is closed')
+
     def _get_connection(self):
+        # Thread-local references outlive a close() performed by another
+        # thread, so a cached connection must pass the same check as a new one.
+        self._ensure_open()
         connection = getattr(self._local, 'connection', None)
         if connection is None:
             connection = self._open_connection()
@@ -791,10 +811,13 @@ class ASRClient:
             connection = None
             try:
                 connection = self._get_connection()
+                # close() may have run while a connection was being obtained.
+                self._ensure_open()
                 connection.request('POST', self.path, body=body, headers=headers)
                 response = connection.getresponse()
                 status = int(response.status)
                 raw = response.read()
+                self._ensure_open()
                 will_close = bool(getattr(response, 'will_close', False))
                 if will_close:
                     self._drop_connection(connection)
@@ -820,11 +843,13 @@ class ASRClient:
                 raise
             except self._RETRYABLE as error:
                 self._drop_connection(connection)
+                self._ensure_open()
                 if attempt == 0:
                     continue
                 raise ASRError(self._safe_error(error)) from None
             except (OSError, http.client.HTTPException) as error:
                 self._drop_connection(connection)
+                self._ensure_open()
                 raise ASRError(self._safe_error(error)) from None
         raise ASRError('ASR request failed')
 
@@ -833,6 +858,11 @@ class ASRClient:
             self._closed = True
             connections = list(self._connections)
             self._connections.clear()
+            # HTTPConnection.request() otherwise silently reconnects when a
+            # worker races with close after obtaining a thread-local reference.
+            for connection in connections:
+                if hasattr(connection, 'auto_open'):
+                    connection.auto_open = False
         for connection in connections:
             try:
                 connection.close()
@@ -1065,7 +1095,6 @@ def main(argv=None):
         instance_lock = _acquire_instance_lock(msvcrt)
         try:
             done = threading.Event()
-            delivery_lock = threading.Lock()
             child = None
             pipeline = None
             child_log = None
@@ -1130,16 +1159,17 @@ def main(argv=None):
                         log('Voice stop requested')
                         return
 
-                    with delivery_lock:
-                        if done.is_set() or STOP.exists():
-                            return
-                        try:
-                            child.stdin.write((compact + '\n').encode('utf-8'))
-                            child.stdin.flush()
-                        except (BrokenPipeError, OSError):
-                            log('Auralis stdin closed; stopping listener')
-                            done.set()
-                            return
+                    # The pipeline's delivery gate remains held across this
+                    # check and write; close() waits for any active delivery.
+                    if done.is_set() or STOP.exists():
+                        return
+                    try:
+                        child.stdin.write((compact + '\n').encode('utf-8'))
+                        child.stdin.flush()
+                    except (BrokenPipeError, OSError):
+                        log('Auralis stdin closed; stopping listener')
+                        done.set()
+                        return
                     log(
                         f'Transcription delivered '
                         f'(characters={len(compact)}, sequence={result.sequence}, '

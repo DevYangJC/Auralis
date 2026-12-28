@@ -260,6 +260,52 @@ class SegmentationTests(unittest.TestCase):
         self.assertEqual(voice_result.speech_ms, 600.0)
         self.assertEqual(segmenter.steady_noise_drops, 1)
 
+    def test_louder_steady_noise_does_not_submit_at_twenty_second_cap(self):
+        for level in (950, 1200):
+            with self.subTest(level=level):
+                segmenter = AdaptiveSegmenter()
+                for index in range(750):
+                    amplitude = level + 10 * math.sin(2 * math.pi * index / 8)
+                    self.assertTrue(segmenter.feed(
+                        alternating_block(amplitude),
+                        captured_at=index * FRAME_SECONDS,
+                    ) is None, f'noise level {level} produced a segment at {index}')
+                self.assertGreaterEqual(segmenter.steady_noise_drops, 1)
+                self.assertGreater(segmenter.threshold, level)
+
+    def test_soft_modulated_speech_over_steady_noise_duration_is_not_discarded(self):
+        segmenter = AdaptiveSegmenter()
+        for index in range(100):
+            amplitude = 600 + 120 * math.sin(2 * math.pi * index / 8)
+            self.assertIsNone(segmenter.feed(
+                alternating_block(amplitude),
+                captured_at=index * FRAME_SECONDS,
+            ))
+        results = [
+            segmenter.feed(SILENCE, captured_at=(100 + i) * FRAME_SECONDS)
+            for i in range(20)
+        ]
+        utterances = [result for result in results if result is not None]
+        self.assertEqual(len(utterances), 1)
+        self.assertEqual(utterances[0].reason, 'endpoint')
+        self.assertEqual(utterances[0].speech_ms, 3000.0)
+        self.assertEqual(segmenter.steady_noise_drops, 0)
+
+    def test_soft_intermittent_speech_is_not_classified_as_continuous_noise(self):
+        segmenter = AdaptiveSegmenter()
+        for index in range(140):
+            amplitude = 600 if index % 20 < 15 else 0
+            self.assertIsNone(segmenter.feed(
+                alternating_block(amplitude),
+                captured_at=index * FRAME_SECONDS,
+            ))
+        results = [
+            segmenter.feed(SILENCE, captured_at=(140 + i) * FRAME_SECONDS)
+            for i in range(20)
+        ]
+        self.assertEqual(sum(result is not None for result in results), 1)
+        self.assertEqual(segmenter.steady_noise_drops, 0)
+
     def test_segmenter_wrapper_keeps_bytes_return_contract(self):
         segmenter = Segmenter()
         results = [
@@ -590,6 +636,118 @@ class ASRClientTests(unittest.TestCase):
         self.assertEqual(sorted(values), ['one', 'two'])
         self.assertEqual(len(factory.connections), 2)
 
+    def test_other_thread_cannot_reuse_connection_after_close(self):
+        factory = ScriptedFactory([[json_response('first'), json_response('late')]])
+        client = ASRClient(self.secret, connection_factory=factory)
+        ready = threading.Event()
+        resume = threading.Event()
+
+        def worker():
+            first = client.transcribe(self.pcm, RATE)
+            ready.set()
+            if not resume.wait(2):
+                raise AssertionError('test did not release worker')
+            try:
+                client.transcribe(self.pcm, RATE)
+            except ASRError as exc:
+                return first, str(exc)
+            return first, 'incorrectly reused connection'
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(worker)
+            try:
+                self.assertTrue(ready.wait(2))
+                client.close()
+            finally:
+                resume.set()
+            first, after_close = future.result(timeout=2)
+        self.assertEqual(first, 'first')
+        self.assertEqual(after_close, 'ASR client is closed')
+        self.assertEqual(len(factory.connections[0].calls), 1)
+
+    def test_close_between_connection_lookup_and_request_prevents_request(self):
+        factory = ScriptedFactory([[json_response('must not be requested')]])
+        client = ASRClient(self.secret, connection_factory=factory)
+        got_connection = threading.Event()
+        resume = threading.Event()
+        original_get = client._get_connection
+
+        def delayed_get():
+            connection = original_get()
+            got_connection.set()
+            if not resume.wait(2):
+                raise AssertionError('test did not release worker')
+            return connection
+
+        with mock.patch.object(client, '_get_connection', side_effect=delayed_get):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(client.transcribe, self.pcm, RATE)
+                try:
+                    self.assertTrue(got_connection.wait(2))
+                    client.close()
+                finally:
+                    resume.set()
+                with self.assertRaisesRegex(ASRError, 'client is closed'):
+                    future.result(timeout=2)
+        self.assertEqual(len(factory.connections[0].calls), 0)
+
+    def test_close_prevents_late_inflight_response_from_being_accepted(self):
+        request_started = threading.Event()
+        resume = threading.Event()
+
+        def block_request():
+            request_started.set()
+            if not resume.wait(2):
+                raise AssertionError('test did not release worker')
+
+        factory = ScriptedFactory([[json_response('late')]], on_request=block_request)
+        client = ASRClient(self.secret, connection_factory=factory)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(client.transcribe, self.pcm, RATE)
+            try:
+                self.assertTrue(request_started.wait(2))
+                before = time.monotonic()
+                client.close()
+                self.assertLess(time.monotonic() - before, 0.5)
+            finally:
+                resume.set()
+            with self.assertRaisesRegex(ASRError, 'client is closed'):
+                future.result(timeout=2)
+        self.assertEqual(len(factory.connections[0].calls), 1)
+
+    def test_close_after_final_check_disables_http_automatic_reconnect(self):
+        connection = http.client.HTTPSConnection('example.invalid', timeout=1)
+        connection.connect = mock.Mock(side_effect=AssertionError('unexpected reconnect'))
+        client = ASRClient(
+            self.secret,
+            connection_factory=lambda host, port, timeout: connection,
+        )
+        checked = threading.Event()
+        resume = threading.Event()
+        original_ensure = client._ensure_open
+        checks = 0
+
+        def delayed_check():
+            nonlocal checks
+            original_ensure()
+            checks += 1
+            if checks == 2:
+                checked.set()
+                if not resume.wait(2):
+                    raise AssertionError('test did not release worker')
+
+        with mock.patch.object(client, '_ensure_open', side_effect=delayed_check):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(client.transcribe, self.pcm, RATE)
+                try:
+                    self.assertTrue(checked.wait(2))
+                    client.close()
+                finally:
+                    resume.set()
+                with self.assertRaisesRegex(ASRError, 'client is closed'):
+                    future.result(timeout=2)
+        connection.connect.assert_not_called()
+
 
 def make_utterance(payload):
     now = time.monotonic()
@@ -774,6 +932,45 @@ class TranscriptionPipelineTests(unittest.TestCase):
         elapsed = time.monotonic() - before
         release.set()
         self.assertLess(elapsed, 1.0)
+
+    def test_close_waits_for_active_delivery_callback_before_returning(self):
+        entered_callback = threading.Event()
+        release_callback = threading.Event()
+        close_started = threading.Event()
+        close_returned = threading.Event()
+        side_effects = []
+
+        def deliver(result):
+            entered_callback.set()
+            if not release_callback.wait(2):
+                raise AssertionError('test did not release callback')
+            side_effects.append(result.text)
+
+        pipeline = TranscriptionPipeline(
+            lambda pcm: 'delivery', deliver, threading.Event(),
+            workers=1, capacity=1,
+        )
+        pipeline.submit(make_utterance(b'audio'))
+        self.assertTrue(entered_callback.wait(2))
+
+        def closer():
+            close_started.set()
+            pipeline.close(timeout=0.01)
+            close_returned.set()
+
+        thread = threading.Thread(target=closer, daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(close_started.wait(2))
+            self.assertFalse(close_returned.wait(0.1))
+            self.assertEqual(side_effects, [])
+        finally:
+            release_callback.set()
+            thread.join(timeout=2)
+        self.assertTrue(close_returned.is_set())
+        self.assertEqual(side_effects, ['delivery'])
+        time.sleep(0.05)
+        self.assertEqual(side_effects, ['delivery'])
 
     def test_errors_are_delivered_with_metadata(self):
         delivered = []
