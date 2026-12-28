@@ -1,0 +1,130 @@
+name: Release Windows installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows-x64:
+    name: Build Windows x64 installer
+    runs-on: windows-latest
+    env:
+      CARGO_HOME: D:\cargo-home
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            desktop/src-tauri -> target
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.22.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install native release prerequisites
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          choco install nasm --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "Unable to install NASM" }
+          cmake --version
+          if ($LASTEXITCODE -ne 0) { throw "CMake is required to build native dependencies" }
+
+      - name: Validate release version
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (Get-Content -LiteralPath "desktop/src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).version
+          $cargoVersion = ([regex]::Match((Get-Content -LiteralPath "Cargo.toml" -Raw), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+          $desktopVersion = ([regex]::Match((Get-Content -LiteralPath "desktop/src-tauri/Cargo.toml" -Raw), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+          $packageVersion = (Get-Content -LiteralPath "desktop/package.json" -Raw | ConvertFrom-Json).version
+          if ($cargoVersion -ne $version -or $desktopVersion -ne $version -or $packageVersion -ne $version) {
+            throw "Version mismatch: tauri=$version engine=$cargoVersion desktop=$desktopVersion package=$packageVersion"
+          }
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $tagVersion = $env:GITHUB_REF_NAME.TrimStart("v")
+            if ($tagVersion -ne $version) {
+              throw "Tag $($env:GITHUB_REF_NAME) does not match application version $version"
+            }
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Build and verify installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          ./tools/build_desktop_release.ps1 -Version "${{ steps.version.outputs.version }}"
+          if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Auralis-v${{ steps.version.outputs.version }}-windows-x64
+          path: |
+            runtime/release/Auralis-Setup-${{ steps.version.outputs.version }}-x64.exe
+            runtime/release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME
+          $version = "${{ steps.version.outputs.version }}"
+          $installer = (Resolve-Path "runtime/release/Auralis-Setup-$version-x64.exe").Path
+          $checksums = (Resolve-Path "runtime/release/SHA256SUMS.txt").Path
+          $notes = (Resolve-Path ".github/release-notes.zh-CN.md").Path
+
+          $releases = & gh release list --repo $env:GH_REPO --limit 100 --json tagName | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw "Unable to query existing releases" }
+          $releaseExists = @($releases | Where-Object { $_.tagName -eq $tag }).Count -gt 0
+          if ($releaseExists) {
+            & gh release upload $tag $installer $checksums --repo $env:GH_REPO --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Unable to upload release assets" }
+            & gh release edit $tag --repo $env:GH_REPO --title "Auralis v$version" --notes-file $notes
+            if ($LASTEXITCODE -ne 0) { throw "Unable to update release notes" }
+          } else {
+            & gh release create $tag $installer $checksums --repo $env:GH_REPO `
+              --title "Auralis v$version" --notes-file $notes --verify-tag
+            if ($LASTEXITCODE -ne 0) { throw "Unable to create GitHub Release" }
+          }

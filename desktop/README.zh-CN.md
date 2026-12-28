@@ -2,6 +2,18 @@
 
 Auralis Desktop 把持续监听、语音设置、状态观察和进程治理收进一个 Tauri 2 应用。你不再需要分别打开 Python 监听器、Rust 引擎和日志窗口；主窗口关闭后会收进系统托盘，托盘里的“退出”才结束麦克风和引擎。
 
+## 下载与安装
+
+从 [GitHub Releases](https://github.com/DevYangJC/Auralis/releases) 下载 `Auralis-Setup-0.2.1-x64.exe` 和 `SHA256SUMS.txt`，在 PowerShell 中核对 SHA-256 后运行安装器：
+
+```powershell
+Get-FileHash .\Auralis-Setup-0.2.1-x64.exe -Algorithm SHA256
+```
+
+安装器要求管理员权限，默认按“所有用户”安装，并可选择目标目录。它自带 Rust 引擎、Python 3.12 监听运行时、WebView2 安装策略以及桌面和开始菜单快捷方式。首次启动应用时 Windows 还会请求 UAC。当前安装包未做 Authenticode 代码签名，SmartScreen 提示时请先核对哈希，再选择“更多信息 → 仍要运行”。
+
+可从 Windows“已安装的应用”或安装目录中的 `uninstall.exe` 卸载。升级和卸载只处理程序文件，`%LOCALAPPDATA%\Auralis` 中的密钥、配置与日志以及 `%APPDATA%\com.auralis.desktop` 中的界面设置会保留。
+
 ## 界面
 
 主界面保持 Aurora Obsidian 语言：深夜蓝底、极光青呼吸、香槟金执行态。左侧是状态、设置、日志；中央是状态核心球、最后一句转写、ASR 与端到端耗时、麦克风噪声底、PID 和事件轨迹。
@@ -28,6 +40,16 @@ pnpm desktop:dev
 开发模式优先使用仓库根目录的 `.venv-listen` 和现有 `runtime\auralis-0.2.0-windows-x64`。如果本地没有运行时，需要先执行 `pnpm stage:runtime`。
 
 ## 构建安装包
+
+在干净仓库中请使用发布脚本；它会构建根引擎、生成第三方许可证、按白名单组装不含本地密钥和日志的运行时、准备固定版本的嵌入式 Python，再调用 Tauri NSIS：
+
+```powershell
+.\tools\build_desktop_release.ps1
+```
+
+发布文件输出到 `runtime\release\Auralis-Setup-<版本>-x64.exe` 与 `SHA256SUMS.txt`。推送 `v<版本>` 标签后，`.github/workflows/release.yml` 会在 Windows Runner 上完成相同构建并发布到 GitHub Releases。
+
+已预先准备 `runtime` 时也可以直接运行：
 
 ```powershell
 pnpm desktop:build

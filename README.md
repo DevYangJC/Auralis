@@ -57,6 +57,16 @@ The always-on workflow launches Auralis with administrator rights, segments spee
 
 ## Quick start
 
+### One-click Windows installer (recommended)
+
+Download `Auralis-Setup-0.2.1-x64.exe` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/DevYangJC/Auralis/releases). The installer includes the desktop console, Rust engine, and Python listener, so normal users do not need to install Python or Rust or start three processes by hand.
+
+```powershell
+Get-FileHash .\Auralis-Setup-0.2.1-x64.exe -Algorithm SHA256
+```
+
+After checking the hash, run the installer, approve administrator access, and choose an installation folder. It installs for all users by default and creates desktop and Start Menu shortcuts. The first Auralis launch also requests UAC so it can operate elevated windows. If Windows shows SmartScreen because the installer is not Authenticode-signed yet, verify the SHA-256 above and choose **More info → Run anyway**.
+
 ### Desktop console
 
 Use `desktop\README.zh-CN.md` when you want one Windows application instead of separate listener and engine processes. It manages voice settings, status, logs, tray behavior, login startup, and safe process cleanup.
@@ -98,7 +108,9 @@ Then double-click **`start-auralis.cmd`**. Windows asks for administrator permis
 
 ### Runtime
 
-Download a release from [Releases](https://github.com/DevYangJC/Auralis/releases) and unpack it into its own folder. The executable is not code-signed, so Windows may show a warning on first launch.
+For normal users, download and run `Auralis-Setup-0.2.1-x64.exe` from [Releases](https://github.com/DevYangJC/Auralis/releases). The installer requests administrator access, supports a custom installation directory, and handles Microsoft Edge WebView2 Runtime through Tauri's standard installer behavior. Uninstall from Windows **Installed apps** or the installed `uninstall.exe`; upgrades and uninstall leave keys, settings, and logs under `%LOCALAPPDATA%\Auralis` and `%APPDATA%\com.auralis.desktop` intact.
+
+Advanced users who only need the command-line engine can clone the repository and build `auralis.exe` using the toolchain instructions below. The executable is not code-signed, so Windows may show a warning on first launch.
 
 | | |
 |---|---|
