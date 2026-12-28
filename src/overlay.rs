@@ -294,6 +294,18 @@ impl Window {
     fn hide(&self) {
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
     }
+
+    fn rescale(&mut self, scale: f32) -> bool {
+        if scale == self.scale {
+            return false;
+        }
+        let Ok(mut new) = Window::new(self.base, scale) else {
+            return false;
+        };
+        new.at = self.at;
+        *self = new;
+        true
+    }
 }
 
 impl Drop for Window {
@@ -389,8 +401,8 @@ fn serve(mut w: Window, mut pill: Option<Pill>, stop: StopButton, rest: Duration
         if moved {
             // displays may have different scalings
             let scale = scaling(w.at);
-            if scale != w.scale && let Ok(new) = Window::new(w.base, scale) {
-                (w, shown) = (Window { at: w.at, ..new }, false);
+            if w.rescale(scale) {
+                shown = false;
             }
             if !shown {
                 let _ = w.paint(None, 1.0);
@@ -472,6 +484,22 @@ mod tests {
             assert_eq!(r.left, w.corner().x);
             w.hide();
             assert!(!IsWindowVisible(w.hwnd).as_bool());
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn window_keeps_its_surface_when_crossing_dpi() {
+        std::thread::spawn(|| unsafe {
+            let d = CreateDesktopW(w!("auralis-dpi-test"), None, None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, None).unwrap();
+            SetThreadDesktop(d).unwrap();
+            let mut w = Window::new(20, 1.0).unwrap();
+            w.at = (300, 200);
+            assert!(w.rescale(1.5));
+            assert_eq!(w.at, (300, 200));
+            assert!(!w.rescale(1.5));
+            w.paint(None, 1.0).unwrap();
         })
         .join()
         .unwrap();
