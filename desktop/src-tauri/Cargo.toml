@@ -1,0 +1,31 @@
+[package]
+name = "auralis-desktop"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Auralis desktop console for the voice-first Windows agent"
+license = "MIT"
+repository = "https://github.com/auralis-app/Auralis"
+
+[lib]
+name = "auralis_desktop_lib"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "auralis-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["clock", "serde"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
+tokio = { version = "1", features = ["time", "sync", "rt-multi-thread", "macros"] }
+winreg = "0.55"
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell"] }
