@@ -275,7 +275,11 @@ impl Agent {
     fn on_said(&mut self, words: &str, since: Instant) {
         let now = Instant::now();
         (self.last_voice, self.stopped) = (now, false);
-        self.log.ev("said", json!({"text": self.log.private(words)}));
+        // Exact shortcut wording is always reduced to its length, even when general text logging is enabled. The instant events carry only
+        // a stable rule id, timing, image count, and result.
+        let shortcut = self.cfg.model.instant && instant::parse(words).is_some();
+        let shown = if shortcut { json!({"chars": words.chars().count()}) } else { self.log.private(words) };
+        self.log.ev("said", json!({"text": shown}));
         // a question that came up while the user was talking about something else is not answered by it
         let unseen = self.confirm.as_ref().is_some_and(|c| c.since > since);
         let answers = self.confirm.is_some() && !unseen;
@@ -320,12 +324,16 @@ impl Agent {
             self.log.ev("resume", json!({}));
             say!("▶ 继续");
         }
-        self.ask_quick();
         if over {
             // whether the marks can go now is for the model to say
+            self.ask_quick();
             self.task.finished = Some(now);
             return;
         }
+        if !answers && !unseen && self.try_instant(words) {
+            return;
+        }
+        self.ask_quick();
         self.ask("speech");
     }
 }
