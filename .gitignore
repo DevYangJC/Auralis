@@ -21,3 +21,4 @@ __pycache__/
 /desktop/dist/
 /desktop/src-tauri/resources/
 /desktop/src-tauri/gen/
+/desktop/src-tauri/target/
