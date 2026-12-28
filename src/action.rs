@@ -267,6 +267,19 @@ impl Action {
         matches!(self, Self::Click { .. } | Self::DoubleClick { .. } | Self::RightClick { .. } | Self::Drag { .. })
     }
 
+    /// The current screenshot's UIA element this step is bound to.
+    pub fn element_id(&self) -> Option<u32> {
+        match self {
+            Self::ClickElement { id } | Self::FocusElement { id } | Self::TypeElement { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Whether this step must be resolved through UI Automation before it can run.
+    pub fn is_element(&self) -> bool {
+        self.element_id().is_some()
+    }
+
     /// Done with mouse or keyboard, or time that has to go by before the next step or the next picture.
     pub fn by_hand(&self) -> bool {
         self.point().is_some()

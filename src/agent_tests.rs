@@ -1986,6 +1986,11 @@ async fn a_row_ends_where_a_look_or_the_users_word_is_needed() {
     r.answers(id, vec![label("t", 700, 700, "这里"), click(100, 100), text("你好")]);
     assert!(r.presses().is_empty() && r.a.acting.is_none());
     assert_eq!(r.marks(), ["t"]);
+    // An element action after a mark also relies on seeing the mark first, so it waits for a fresh picture.
+    let id = r.flight();
+    r.answers(id, vec![label("u", 800, 700, "那里"), Action::ClickElement { id: 1 }, text("你好")]);
+    assert!(r.presses().is_empty() && r.a.acting.is_none());
+    assert_eq!(r.marks(), ["t", "u"]);
 }
 
 #[tokio::test]
@@ -2977,4 +2982,122 @@ async fn instant_commands_respect_confirmation_cancellation_and_foreground_backo
     r.enter("刷新");
     assert!(r.a.acting.is_none() && r.a.flights.is_empty(), "an exact command cannot bypass a foreground retry delay");
     assert_eq!(r.a.put_off, Some("speech"));
+}
+
+fn bound_uia(foreground: u64) -> Arc<Snapshot> {
+    let target = crate::uia::Target { foreground, pid: 42, start_time: 99 };
+    let view = crate::uia::View { x: 0, y: 0, w: 1920, h: 1080, sent: (1920, 1080) };
+    Arc::new(Snapshot {
+        foreground,
+        pid: target.pid,
+        start_time: target.start_time,
+        region: [0, 0, 1920, 1080],
+        sent: (1920, 1080),
+        target,
+        view,
+        elements: vec![
+            crate::uia::Element {
+                id: 1,
+                handle: 0,
+                role: "button".into(),
+                name: "Save".into(),
+                automation_id: "save".into(),
+                help_text: String::new(),
+                value: String::new(),
+                enabled: true,
+                focused: false,
+                secure: false,
+                rect: [10, 20, 200, 50],
+                dialog: None,
+                covered: false,
+                patterns: Default::default(),
+            },
+            crate::uia::Element {
+                id: 2,
+                handle: 1,
+                role: "field".into(),
+                name: "Message".into(),
+                automation_id: "message".into(),
+                help_text: String::new(),
+                value: String::new(),
+                enabled: true,
+                focused: false,
+                secure: false,
+                rect: [210, 220, 200, 50],
+                dialog: None,
+                covered: false,
+                patterns: Default::default(),
+            },
+        ],
+        truncated: false,
+    })
+}
+
+#[tokio::test]
+async fn the_current_uia_table_goes_with_the_screenshot_and_its_snapshot_is_bound() {
+    let mut r = rig("uia-prompt");
+    r.a.cfg.model.quick = false;
+    r.a.cfg.model.instant = false;
+    r.a.forced_foreground = Some(10);
+    r.a.front.observe(10, Instant::now() - Duration::from_secs(1));
+    let table = bound_uia(10);
+    r.a.forced_uia = Some(table.clone());
+    let script: Script = Arc::new(std::sync::Mutex::new(VecDeque::from([waits()])));
+    let (url, mut asked) = pretend_openai(script).await;
+    r.with_model(url, None);
+    r.hear("use the current window elements", 0.9, 0.9);
+    let id = r.flight();
+    assert_eq!(r.a.flights[&id].basis.uia.as_deref(), Some(&*table));
+    let question = tokio::time::timeout(Duration::from_secs(3), asked.recv()).await.unwrap().unwrap();
+    let said = texts(&question);
+    assert!(said.contains("#1 button \"Save\" @110,45"), "{said}");
+    assert!(said.contains("#2 field \"Message\" @310,245"), "{said}");
+    assert!(said.contains("#N is valid only for this screenshot"), "{said}");
+    assert!(question["tools"].to_string().contains("click_element"));
+    assert!(events_in(&r.written()).iter().any(|e| e["ev"] == "ask" && e["uia"] == 2));
+}
+
+#[tokio::test]
+async fn element_actions_keep_their_snapshot_through_the_executor_queue() {
+    let mut r = rig_with_log("uia-jobs", false);
+    r.a.cfg.model.quick = false;
+    r.a.cfg.model.instant = false;
+    r.a.forced_foreground = Some(10);
+    r.a.front.observe(10, Instant::now() - Duration::from_secs(1));
+    let table = bound_uia(10);
+    r.a.forced_uia = Some(table.clone());
+    r.hear("click save then type a message", 0.9, 0.9);
+    let id = r.flight();
+    r.answers(id, vec![Action::ClickElement { id: 1 }, Action::TypeElement { id: 2, text: "hello".into() }]);
+    let first = r.jobs.try_recv().expect("the first element action");
+    let Job::Do { action, basis, follows, .. } = &first else { panic!("an element action is a normal Do job") };
+    assert_eq!(action, &Action::ClickElement { id: 1 });
+    assert_eq!(basis.uia.as_deref(), Some(&*table));
+    assert!(!*follows);
+    r.hands_done(true);
+    let second = r.jobs.try_recv().expect("the second element action");
+    let Job::Do { action, basis, follows, .. } = &second else { panic!("the second element action is a normal Do job") };
+    assert_eq!(action, &Action::TypeElement { id: 2, text: "hello".into() });
+    assert_eq!(basis.uia.as_deref(), Some(&*table));
+    assert_eq!(basis.foreground, 10, "later element actions stay bound to the snapshot window");
+    assert!(*follows);
+    assert!(r.written().contains("type_element"));
+    assert!(!r.written().contains("hello"), "type_element text stays private in logs:\n{}", r.written());
+}
+
+#[tokio::test]
+async fn a_stale_uia_action_asks_for_a_fresh_picture() {
+    let mut r = rig("uia-stale");
+    r.a.cfg.model.quick = false;
+    r.a.cfg.model.instant = false;
+    r.a.forced_foreground = Some(10);
+    r.a.front.observe(10, Instant::now() - Duration::from_secs(1));
+    let table = bound_uia(10);
+    r.a.forced_uia = Some(table);
+    r.hear("click the save button", 0.9, 0.9);
+    let id = r.flight();
+    r.answers(id, vec![Action::ClickElement { id: 1 }]);
+    r.executor(Kind::Stale(crate::executor::ELEMENT_STALE), false);
+    assert_eq!(r.asked(), Some("stale"));
+    assert_eq!(looking(&r), 1, "one fresh look, without a retry loop");
 }

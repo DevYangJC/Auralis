@@ -20,6 +20,7 @@ use crate::frame_history::Pages;
 use crate::sim::Sim;
 use crate::phrases;
 use crate::track::{Ids, News, Target, Tracker};
+use crate::uia::Snapshot;
 use crate::crops::{self, Whole};
 use serde_json::json;
 use std::collections::{BTreeMap, VecDeque};
@@ -742,6 +743,8 @@ pub struct Agent {
     screen_wait_seq: u64,
     #[cfg(test)]
     forced_foreground: Option<u64>,
+    #[cfg(test)]
+    forced_uia: Option<Arc<Snapshot>>,
     pub ink: Ink,
     /// Set while the answer in `acting` draws.
     marking: Option<Marking>,
@@ -864,6 +867,8 @@ impl Agent {
             screen_wait_seq: 0,
             #[cfg(test)]
             forced_foreground: None,
+            #[cfg(test)]
+            forced_uia: None,
             ink,
             marking: None,
             placed: Vec::new(),
@@ -1401,6 +1406,30 @@ impl Agent {
         self.vision.line.as_ref().filter(|_| self.cfg.model.session && usable)
     }
 
+    /// Capture the foreground window's UIA tree for this exact screenshot and model image size.
+    /// UIA is optional: any refusal or failure leaves the visual screenshot path working unchanged.
+    fn uia_table(&self, foreground: u64, frame: &Frame, sent: (u32, u32), allowed: bool) -> Option<Arc<Snapshot>> {
+        if !allowed || !self.opts.execute || self.opts.sim.is_some() {
+            return None;
+        }
+        let region = [frame.x, frame.y, frame.w as i32, frame.h as i32];
+        #[cfg(test)]
+        {
+            return self.forced_uia.clone().filter(|s| s.foreground == foreground && s.region == region && s.sent == sent);
+        }
+        #[cfg(not(test))]
+        {
+            match crate::uia::capture(foreground, region, sent) {
+                Ok(snapshot) if !snapshot.elements.is_empty() => Some(Arc::new(snapshot)),
+                Ok(_) => None,
+                Err(error) => {
+                    self.log.ev("uia_unavailable", json!({"error": clip(&error, 160)}));
+                    None
+                }
+            }
+        }
+    }
+
     fn ask(&mut self, why: &'static str) {
         let looks = after_marks(why);
         if self.session.is_none() || self.paused.is_some() && !looks || self.confirm.is_some() {
@@ -1481,9 +1510,11 @@ impl Agent {
         }
         let think = self.task.think && !looks && !matches!(why, "hedge" | "meanwhile") && self.cfg.provider.think != "none";
         let id = self.next_id();
-        let basis = Basis { frame: frame.clone(), foreground, marks: self.ink.watch.rev(), insist: false };
+        let uia_table = self.uia_table(foreground, &frame, size, !looks);
+        let uia_count = uia_table.as_ref().map_or(0, |table| table.elements.len());
+        let basis = Basis { frame: frame.clone(), foreground, marks: self.ink.watch.rev(), uia: uia_table.clone(), insist: false };
         let known = Known { task: self.task.id, heard: self.task.heard.len(), steps: self.task.steps.len(), frame: frame.clone(), sharp: !small || self.cfg.provider.small_height == FULL, page: self.pages.newest(), back: !back.is_empty(), think };
-        self.log.ev("ask", json!({"id": id, "why": why, "heard": self.task.heard.chars().count(), "images": images, "height": size.1, "parts": views.iter().map(|v| v.area).collect::<Vec<_>>(), "screen": frame.display + 1, "think": think,
+        self.log.ev("ask", json!({"id": id, "why": why, "heard": self.task.heard.chars().count(), "images": images, "height": size.1, "parts": views.iter().map(|v| v.area).collect::<Vec<_>>(), "screen": frame.display + 1, "think": think, "uia": uia_count,
             "line": conn, "from": self.head.as_ref().map(|h| h.flight), "tokens": self.head.as_ref().map(|h| h.tokens)}));
         let layout = displays::layout(&self.view.displays(), frame.display);
         let mut text = match &self.head {
@@ -1494,6 +1525,7 @@ impl Agent {
             None => self.task.prompt(&layout, &self.ink.watch.seen()) + &self.earlier() + &self.pages.list(&frame, 0),
         };
         text += &(self.murmur() + &self.marks_text(&frame, size));
+        text += &uia_table.as_ref().map(|table| table.prompt()).unwrap_or_default();
         text += &self.notes(why, long.then(|| acts - self.task.spoken.1), think);
         text += &self.state(&frame, size);
         let link = conn.map(|conn| Link {
@@ -1835,7 +1867,7 @@ impl Agent {
         let id = self.next_id();
         let known = Known { task: self.task.id, heard: len, steps: self.task.steps.len(), frame: frame.clone(), sharp: true, page: 0, back: false, think: false };
         let foreground = self.observe_foreground(Instant::now());
-        let basis = Basis { frame, foreground, marks: seen.rev, insist: false };
+        let basis = Basis { frame, foreground, marks: seen.rev, uia: None, insist: false };
         self.log.ev("ask", json!({"id": id, "why": "quick", "heard": self.task.heard.chars().count(), "images": 0}));
         let text = self.task.quick_prompt() + &Self::quick_marks(&seen);
         self.launch(id, "quick", Ask::quick(text, marks), hold, basis, known);
@@ -1868,7 +1900,7 @@ impl Agent {
         let id = self.next_id();
         let heard = self.task.heard.len();
         let run = InstantRun { rule: plan.rule, label: plan.label, started: now, task: self.task.id, heard };
-        let basis = Basis { frame: frame.clone(), foreground, marks: seen, insist: false };
+        let basis = Basis { frame: frame.clone(), foreground, marks: seen, uia: None, insist: false };
         let known = Known {
             task: self.task.id,
             heard,
@@ -2071,7 +2103,7 @@ impl Agent {
                             }
                         }
                     }
-                    a if only_marks || self.marking.is_some() && a.point().is_some() => {
+                    a if only_marks || self.marking.is_some() && (a.point().is_some() || a.is_element()) => {
                         // not now; or decided without seeing the marks that were just drawn, so it is decided again with them
                         self.log.ev("ignored", json!({"id": id, "action": a.name()}));
                         // and what comes after it relies on it
@@ -2653,11 +2685,16 @@ impl Agent {
             return if a.closed { self.row_over() };
         };
         let frame = frame.unwrap_or_else(|| a.seen.frame.clone());
+        let uia = a.seen.uia.clone();
         a.basis = match q.action.point() {
+            // Element ids belong to this snapshot and this exact foreground window, including after an earlier step.
+            _ if q.action.is_element() => Basis { foreground: a.seen.foreground, uia, insist: a.insist, ..a.seen.clone() },
             // the keyboard goes to whatever has the focus by now
-            None => Basis { frame, foreground: ANY_WINDOW, marks, insist: a.insist },
+            None => Basis { frame, foreground: ANY_WINDOW, marks, uia, insist: a.insist },
             // pressing it may well have changed it, but must not have put another window there
-            Some(p) if a.pressed.iter().any(|&o| close_by(o, p)) => Basis { frame, foreground: a.front, marks: a.seen.marks, insist: a.insist },
+            Some(p) if a.pressed.iter().any(|&o| close_by(o, p)) => {
+                Basis { frame, foreground: a.front, marks: a.seen.marks, uia, insist: a.insist }
+            }
             // the target has to look as it did on the picture, whichever window is in front
             Some(_) => Basis { foreground: ANY_WINDOW, insist: a.insist, ..a.seen.clone() },
         };
