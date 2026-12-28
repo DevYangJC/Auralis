@@ -1,41 +1,315 @@
+import concurrent.futures
+import contextlib
+import http.client
+import io
+import json
+import math
 import struct
+import sys
 import tempfile
+import threading
+import time
+import types
 import unittest
-from unittest import mock
+import wave
 from pathlib import Path
+from unittest import mock
 
-from continuous_listen import RUNTIME, Segmenter, key, read_env_key
+from continuous_listen import (
+    ASR_BOUNDARY,
+    ASRClient,
+    ASRError,
+    AdaptiveSegmenter,
+    RUNTIME,
+    Segmenter,
+    TranscriptionPipeline,
+    Utterance,
+    build_parser,
+    is_stop_phrase,
+    key,
+    main,
+    read_env_key,
+    run_synthetic_benchmark,
+)
+
+
+RATE = 24000
+FRAME_SAMPLES = 720
+FRAME_SECONDS = 0.03
+SILENCE = bytes(FRAME_SAMPLES * 2)
+
+
+def alternating_block(amplitude, samples=FRAME_SAMPLES):
+    value = int(round(amplitude))
+    pattern = struct.pack('<hh', value, -value)
+    block = pattern * (samples // 2)
+    if samples % 2:
+        block += struct.pack('<h', value)
+    return block
+
+
+def wait_until(predicate, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return predicate()
 
 
 class SegmentationTests(unittest.TestCase):
     def setUp(self):
-        self.silence = bytes(720 * 2)
-        self.voice = struct.pack('<720h', *([1000, -1000] * 360))
+        self.voice = alternating_block(1000)
 
     def test_silence_never_submits(self):
-        segmenter = Segmenter()
-        self.assertTrue(all(segmenter.feed(self.silence) is None for _ in range(1000)))
+        segmenter = AdaptiveSegmenter()
+        results = [
+            segmenter.feed(SILENCE, captured_at=index * FRAME_SECONDS)
+            for index in range(1000)
+        ]
+        self.assertTrue(all(result is None for result in results))
+        self.assertEqual(segmenter.steady_noise_drops, 0)
+        self.assertEqual(segmenter.short_noise_drops, 0)
 
-    def test_speech_submits_once_after_pause_and_resets(self):
-        segmenter = Segmenter()
+    def test_speech_submits_at_600ms_endpoint_with_300ms_preroll_and_240ms_minimum(self):
+        segmenter = AdaptiveSegmenter()
+        index = 0
         for _ in range(10):
-            self.assertIsNone(segmenter.feed(self.silence))
+            self.assertIsNone(segmenter.feed(SILENCE, captured_at=index * FRAME_SECONDS))
+            index += 1
         for _ in range(20):
-            self.assertIsNone(segmenter.feed(self.voice))
-        for _ in range(29):
-            self.assertIsNone(segmenter.feed(self.silence))
-        self.assertIn(self.voice, segmenter.feed(self.silence))
-        self.assertTrue(all(segmenter.feed(self.silence) is None for _ in range(100)))
+            self.assertIsNone(segmenter.feed(self.voice, captured_at=index * FRAME_SECONDS))
+            index += 1
+        for _ in range(19):
+            self.assertIsNone(segmenter.feed(SILENCE, captured_at=index * FRAME_SECONDS))
+            index += 1
+
+        utterance = segmenter.feed(SILENCE, captured_at=index * FRAME_SECONDS)
+
+        self.assertIsInstance(utterance, Utterance)
+        self.assertEqual(utterance.reason, 'endpoint')
+        self.assertEqual(utterance.speech_ms, 600.0)
+        self.assertEqual(utterance.duration_ms, 1500.0)
+        self.assertGreaterEqual(utterance.speech_end_to_segment_ms, 600.0)
+        self.assertLessEqual(utterance.speech_end_to_segment_ms, 660.0)
+        self.assertEqual(utterance.pcm[: 10 * FRAME_SAMPLES * 2], SILENCE * 10)
+        self.assertEqual(utterance.voiced_blocks, 20)
+        self.assertTrue(
+            all(
+                segmenter.feed(SILENCE, captured_at=(index + offset) * FRAME_SECONDS)
+                is None
+                for offset in range(1, 101)
+            )
+        )
+
+    def test_endpoint_is_configurable_inside_acceptance_band(self):
+        segmenter = AdaptiveSegmenter(endpoint_ms=630)
+        index = 0
+        for _ in range(10):
+            segmenter.feed(SILENCE, captured_at=index * FRAME_SECONDS)
+            index += 1
+        for _ in range(20):
+            segmenter.feed(self.voice, captured_at=index * FRAME_SECONDS)
+            index += 1
+        for _ in range(20):
+            self.assertIsNone(
+                segmenter.feed(SILENCE, captured_at=index * FRAME_SECONDS)
+            )
+            index += 1
+        utterance = segmenter.feed(SILENCE, captured_at=index * FRAME_SECONDS)
+        self.assertIsNotNone(utterance)
+        self.assertEqual(utterance.speech_end_to_segment_ms, 630.0)
+
+    def test_preroll_keeps_only_the_latest_300ms_before_speech(self):
+        segmenter = AdaptiveSegmenter()
+        quiet_blocks = [alternating_block(10 + index * 10) for index in range(20)]
+        for index, block in enumerate(quiet_blocks):
+            self.assertIsNone(
+                segmenter.feed(block, captured_at=index * FRAME_SECONDS)
+            )
+        index = len(quiet_blocks)
+        for _ in range(20):
+            segmenter.feed(self.voice, captured_at=index * FRAME_SECONDS)
+            index += 1
+        utterance = None
+        for _ in range(20):
+            utterance = segmenter.feed(
+                SILENCE, captured_at=index * FRAME_SECONDS
+            )
+            index += 1
+        self.assertIsNotNone(utterance)
+        self.assertEqual(utterance.pcm[: 10 * FRAME_SAMPLES * 2], b''.join(quiet_blocks[-10:]))
+        self.assertEqual(utterance.duration_ms, 1500.0)
 
     def test_short_noise_is_discarded(self):
-        segmenter = Segmenter()
-        segmenter.feed(self.voice)
-        self.assertTrue(all(segmenter.feed(self.silence) is None for _ in range(40)))
+        segmenter = AdaptiveSegmenter()
+        for index in range(7):
+            self.assertIsNone(
+                segmenter.feed(self.voice, captured_at=index * FRAME_SECONDS)
+            )
+        results = [
+            segmenter.feed(SILENCE, captured_at=(7 + offset) * FRAME_SECONDS)
+            for offset in range(60)
+        ]
+        self.assertTrue(all(result is None for result in results))
+        self.assertEqual(segmenter.last_reason, 'too-short')
+        self.assertEqual(segmenter.short_noise_drops, 1)
 
-    def test_long_speech_is_bounded(self):
+    def test_exact_240ms_minimum_speech_is_kept(self):
+        segmenter = AdaptiveSegmenter()
+        index = 0
+        for _ in range(8):
+            segmenter.feed(self.voice, captured_at=index * FRAME_SECONDS)
+            index += 1
+        for _ in range(19):
+            self.assertIsNone(
+                segmenter.feed(SILENCE, captured_at=index * FRAME_SECONDS)
+            )
+            index += 1
+        utterance = segmenter.feed(
+            SILENCE, captured_at=index * FRAME_SECONDS
+        )
+        self.assertIsNotNone(utterance)
+        self.assertEqual(utterance.speech_ms, 240.0)
+        self.assertEqual(utterance.reason, 'endpoint')
+
+    def test_modulated_long_speech_is_capped_at_twenty_seconds(self):
+        segmenter = AdaptiveSegmenter()
+        results = []
+        for index in range(700):
+            amplitude = 1500 + 350 * math.sin(2 * math.pi * index / 8)
+            utterance = segmenter.feed(
+                alternating_block(amplitude),
+                captured_at=index * FRAME_SECONDS,
+            )
+            if utterance is not None:
+                results.append(utterance)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].reason, 'max-utterance')
+        self.assertEqual(results[0].duration_ms, 20000.0)
+        self.assertEqual(segmenter.steady_noise_drops, 0)
+
+    def test_moderate_room_noise_raises_floor_and_voice_still_submits(self):
+        segmenter = AdaptiveSegmenter()
+        room_noise = alternating_block(330)
+        for index in range(150):
+            self.assertIsNone(
+                segmenter.feed(room_noise, captured_at=index * FRAME_SECONDS)
+            )
+        self.assertGreater(segmenter.noise_floor, 300)
+        self.assertGreater(segmenter.threshold, 500)
+        self.assertGreaterEqual(segmenter.threshold, 400)
+
+        index = 150
+        for _ in range(20):
+            self.assertIsNone(
+                segmenter.feed(
+                    alternating_block(1100), captured_at=index * FRAME_SECONDS
+                )
+            )
+            index += 1
+        result = None
+        for _ in range(30):
+            result = segmenter.feed(SILENCE, captured_at=index * FRAME_SECONDS)
+            index += 1
+            if result is not None:
+                break
+        self.assertIsNotNone(result)
+        self.assertEqual(result.reason, 'endpoint')
+        self.assertEqual(result.speech_ms, 600.0)
+
+    def test_steady_fan_noise_is_absorbed_and_later_voice_is_detected(self):
+        segmenter = AdaptiveSegmenter()
+        fan_results = []
+        for index in range(120):
+            fan_rms = 536 + 16 * math.sin(2 * math.pi * index / 8)
+            fan_results.append(
+                segmenter.feed(
+                    alternating_block(fan_rms),
+                    captured_at=index * FRAME_SECONDS,
+                )
+            )
+        self.assertTrue(all(result is None for result in fan_results))
+        self.assertEqual(segmenter.steady_noise_drops, 1)
+        self.assertGreater(segmenter.threshold, 760)
+        self.assertGreater(segmenter.noise_floor, 500)
+
+        for index in range(120, 220):
+            self.assertIsNone(
+                segmenter.feed(
+                    alternating_block(536 + 16 * math.sin(2 * math.pi * index / 8)),
+                    captured_at=index * FRAME_SECONDS,
+                )
+            )
+        self.assertEqual(segmenter.steady_noise_drops, 1)
+
+        index = 220
+        for _ in range(20):
+            self.assertIsNone(
+                segmenter.feed(
+                    alternating_block(1400), captured_at=index * FRAME_SECONDS
+                )
+            )
+            index += 1
+        voice_result = None
+        for _ in range(20):
+            voice_result = segmenter.feed(SILENCE, captured_at=index * FRAME_SECONDS)
+            index += 1
+        self.assertIsNotNone(voice_result)
+        self.assertEqual(voice_result.reason, 'endpoint')
+        self.assertEqual(voice_result.speech_ms, 600.0)
+        self.assertEqual(segmenter.steady_noise_drops, 1)
+
+    def test_segmenter_wrapper_keeps_bytes_return_contract(self):
         segmenter = Segmenter()
-        results = [segmenter.feed(self.voice) for _ in range(700)]
-        self.assertEqual(sum(result is not None for result in results), 1)
+        results = [
+            segmenter.feed(self.voice, captured_at=index * FRAME_SECONDS)
+            for index in range(20)
+        ]
+        results.extend(
+            segmenter.feed(SILENCE, captured_at=(20 + index) * FRAME_SECONDS)
+            for index in range(20)
+        )
+        submitted = [result for result in results if result is not None]
+        self.assertEqual(len(submitted), 1)
+        self.assertIsInstance(submitted[0], bytes)
+        self.assertEqual(segmenter.last_reason, 'endpoint')
+
+    def test_stop_phrases_accept_whitespace_and_punctuation(self):
+        self.assertTrue(is_stop_phrase('停止监听。'))
+        self.assertTrue(is_stop_phrase(' 关闭监听！ '))
+        self.assertFalse(is_stop_phrase('请停止监听并保存'))
+
+
+class CLIAndBenchmarkTests(unittest.TestCase):
+    def test_cli_defaults_cover_latency_contract(self):
+        args = build_parser().parse_args([])
+        self.assertEqual(args.endpoint_ms, 600)
+        self.assertEqual(args.threshold, 400)
+        self.assertEqual(args.pre_roll_ms, 300)
+        self.assertEqual(args.steady_noise_ms, 1800)
+        self.assertEqual(args.workers, 2)
+        self.assertEqual(args.queue_size, 3)
+
+    def test_synthetic_thirty_second_benchmark(self):
+        report = run_synthetic_benchmark(30.0)
+        self.assertEqual(report['blocks'], 1000)
+        self.assertEqual(report['steady_noise_drops'], 1)
+        self.assertEqual(report['short_noise_drops'], 1)
+        self.assertEqual(len(report['utterances']), 4)
+        self.assertTrue(
+            all(
+                item['reason'] == 'endpoint'
+                for item in report['utterances']
+            )
+        )
+        self.assertTrue(
+            all(
+                600 <= item['speech_end_to_segment_ms'] <= 660
+                for item in report['utterances']
+            )
+        )
+        self.assertGreater(report['peak_threshold'], 760)
 
 
 class BrandAndConfigTests(unittest.TestCase):
@@ -46,7 +320,10 @@ class BrandAndConfigTests(unittest.TestCase):
     def test_env_file_reader_trims_and_ignores_other_values(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / '.env'
-            path.write_text('OPENAI_API_KEY=x\nDEEPSEEK_API_KEY="test-value"\n', encoding='utf-8')
+            path.write_text(
+                'OPENAI_API_KEY=x\nDEEPSEEK_API_KEY="test-value"\n',
+                encoding='utf-8',
+            )
             self.assertEqual(read_env_key(path), 'test-value')
             self.assertIsNone(read_env_key(Path(folder) / 'missing.env'))
 
@@ -54,8 +331,587 @@ class BrandAndConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             with mock.patch.dict('os.environ', {'DEEPSEEK_API_KEY': 'from-environment'}):
-                with mock.patch('continuous_listen.RUNTIME', root), mock.patch('continuous_listen.ROOT', root):
+                with mock.patch('continuous_listen.RUNTIME', root), mock.patch(
+                    'continuous_listen.ROOT', root
+                ):
                     self.assertEqual(key(), 'from-environment')
+
+
+class FakeResponse:
+    def __init__(self, body=b'', status=200, will_close=False):
+        self.status = status
+        self.reason = 'OK' if status < 400 else 'ERROR'
+        self.will_close = will_close
+        self._body = body
+
+    def read(self):
+        return self._body
+
+
+class FakeConnection:
+    def __init__(self, actions, on_request=None):
+        self.actions = list(actions)
+        self.on_request = on_request
+        self.calls = []
+        self.closed = False
+
+    def request(self, method, path, body=None, headers=None):
+        self.calls.append(
+            {
+                'method': method,
+                'path': path,
+                'body': body,
+                'headers': dict(headers or {}),
+            }
+        )
+        if self.on_request is not None:
+            self.on_request()
+
+    def getresponse(self):
+        action = self.actions.pop(0)
+        if isinstance(action, BaseException):
+            raise action
+        return action
+
+    def close(self):
+        self.closed = True
+
+
+class ScriptedFactory:
+    def __init__(self, scripts, on_request=None):
+        self._scripts = [list(script) for script in scripts]
+        self._on_request = on_request
+        self.connections = []
+        self.lock = threading.Lock()
+
+    def __call__(self, host, port, timeout):
+        with self.lock:
+            connection = FakeConnection(self._scripts.pop(0), self._on_request)
+            self.connections.append(connection)
+            return connection
+
+
+def json_response(text, status=200, will_close=False):
+    return FakeResponse(
+        json.dumps({'text': text}).encode('utf-8'),
+        status=status,
+        will_close=will_close,
+    )
+
+
+class ASRClientTests(unittest.TestCase):
+    def setUp(self):
+        self.secret = 'unit-test-secret-never-log-this'
+        self.pcm = alternating_block(100, samples=320)
+
+    def test_multipart_wav_and_keepalive_headers(self):
+        response = json_response(' hello \n')
+        factory = ScriptedFactory([[response]])
+        client = ASRClient(self.secret, connection_factory=factory)
+        try:
+            result = client.transcribe(self.pcm, 16000)
+        finally:
+            client.close()
+
+        self.assertEqual(result, 'hello')
+        connection = factory.connections[0]
+        call = connection.calls[0]
+        self.assertEqual(call['method'], 'POST')
+        self.assertEqual(call['path'], '/v1/tools/asr')
+        self.assertEqual(call['headers']['Authorization'], 'Bearer ' + self.secret)
+        self.assertEqual(call['headers']['Connection'], 'keep-alive')
+        self.assertEqual(
+            call['headers']['Content-Type'],
+            f'multipart/form-data; boundary={ASR_BOUNDARY}',
+        )
+        self.assertEqual(
+            call['headers']['Content-Length'], str(len(call['body']))
+        )
+        prefix = (
+            f'--{ASR_BOUNDARY}\r\n'
+            'Content-Disposition: form-data; name="file"; '
+            'filename="speech.wav"\r\n'
+            'Content-Type: audio/wav\r\n\r\n'
+        ).encode('ascii')
+        suffix = f'\r\n--{ASR_BOUNDARY}--\r\n'.encode('ascii')
+        wav_audio = call['body'][len(prefix) : -len(suffix)]
+        self.assertTrue(call['body'].startswith(prefix))
+        self.assertTrue(call['body'].endswith(suffix))
+        with wave.open(io.BytesIO(wav_audio), 'rb') as input_wav:
+            self.assertEqual(input_wav.getnchannels(), 1)
+            self.assertEqual(input_wav.getsampwidth(), 2)
+            self.assertEqual(input_wav.getframerate(), 16000)
+            self.assertEqual(input_wav.getnframes(), 320)
+            self.assertEqual(input_wav.readframes(320), self.pcm)
+        self.assertTrue(connection.closed)
+
+    def test_default_transport_is_https_connection(self):
+        connection = mock.Mock()
+        connection.getresponse.return_value = json_response('https')
+        with mock.patch(
+            'continuous_listen.http.client.HTTPSConnection',
+            return_value=connection,
+        ) as constructor:
+            client = ASRClient(self.secret, timeout=12.5)
+            try:
+                self.assertEqual(client.transcribe(self.pcm, RATE), 'https')
+            finally:
+                client.close()
+        constructor.assert_called_once_with(
+            'api.deepseek.com',
+            443,
+            timeout=12.5,
+            context=None,
+        )
+        self.assertTrue(connection.closed)
+
+    def test_connection_is_reused_for_successive_requests(self):
+        factory = ScriptedFactory(
+            [[json_response('first'), json_response('second')]]
+        )
+        client = ASRClient(self.secret, connection_factory=factory)
+        try:
+            self.assertEqual(client.transcribe(self.pcm, RATE), 'first')
+            self.assertEqual(client.transcribe(self.pcm, RATE), 'second')
+        finally:
+            client.close()
+        self.assertEqual(len(factory.connections), 1)
+        self.assertEqual(len(factory.connections[0].calls), 2)
+
+    def test_connection_closed_by_response_is_replaced(self):
+        factory = ScriptedFactory(
+            [
+                [json_response('first', will_close=True)],
+                [json_response('second')],
+            ]
+        )
+        client = ASRClient(self.secret, connection_factory=factory)
+        try:
+            self.assertEqual(client.transcribe(self.pcm, RATE), 'first')
+            self.assertEqual(client.transcribe(self.pcm, RATE), 'second')
+        finally:
+            client.close()
+        self.assertEqual(len(factory.connections), 2)
+        self.assertTrue(factory.connections[0].closed)
+
+    def test_remote_disconnect_reconnects_and_retries_once(self):
+        factory = ScriptedFactory(
+            [
+                [http.client.RemoteDisconnected('remote closed')],
+                [json_response('recovered')],
+            ]
+        )
+        client = ASRClient(self.secret, connection_factory=factory)
+        try:
+            self.assertEqual(client.transcribe(self.pcm, RATE), 'recovered')
+        finally:
+            client.close()
+        self.assertEqual(len(factory.connections), 2)
+        self.assertEqual(len(factory.connections[0].calls), 1)
+        self.assertEqual(len(factory.connections[1].calls), 1)
+        self.assertTrue(factory.connections[0].closed)
+
+    def test_reconnect_failure_is_sanitized(self):
+        factory = ScriptedFactory(
+            [
+                [http.client.RemoteDisconnected('bad ' + self.secret)],
+                [ConnectionResetError('again ' + self.secret)],
+            ]
+        )
+        client = ASRClient(self.secret, connection_factory=factory)
+        try:
+            with self.assertRaises(ASRError) as caught:
+                client.transcribe(self.pcm, RATE)
+        finally:
+            client.close()
+        self.assertEqual(len(factory.connections), 2)
+        self.assertNotIn(self.secret, str(caught.exception))
+        self.assertEqual(
+            str(caught.exception),
+            'ASR connection failed (ConnectionResetError)',
+        )
+
+    def test_timeout_is_reported_without_retrying_uncertain_request(self):
+        factory = ScriptedFactory(
+            [[TimeoutError('request may already have been processed')]]
+        )
+        client = ASRClient(self.secret, connection_factory=factory)
+        try:
+            with self.assertRaises(ASRError) as caught:
+                client.transcribe(self.pcm, RATE)
+        finally:
+            client.close()
+        self.assertEqual(len(factory.connections), 1)
+        self.assertEqual(
+            str(caught.exception),
+            'ASR connection failed (TimeoutError)',
+        )
+
+    def test_http_error_exposes_status_without_response_body_or_secret(self):
+        response = FakeResponse(
+            json.dumps({'error': 'invalid key ' + self.secret}).encode('utf-8'),
+            status=401,
+        )
+        factory = ScriptedFactory([[response]])
+        client = ASRClient(self.secret, connection_factory=factory)
+        try:
+            with self.assertRaises(ASRError) as caught:
+                client.transcribe(self.pcm, RATE)
+        finally:
+            client.close()
+        self.assertEqual(caught.exception.status, 401)
+        self.assertNotIn(self.secret, str(caught.exception))
+        self.assertNotIn('invalid key', str(caught.exception))
+
+    def test_invalid_json_is_reported_as_asr_error(self):
+        factory = ScriptedFactory([[FakeResponse(b'not-json', status=200)]])
+        client = ASRClient(self.secret, connection_factory=factory)
+        try:
+            with self.assertRaises(ASRError) as caught:
+                client.transcribe(self.pcm, RATE)
+        finally:
+            client.close()
+        self.assertEqual(caught.exception.status, 200)
+
+    def test_same_client_uses_thread_local_connections_concurrently(self):
+        barrier = threading.Barrier(2)
+        scripts = [[json_response('one')], [json_response('two')]]
+        factory = ScriptedFactory(scripts, on_request=barrier.wait)
+        client = ASRClient(self.secret, connection_factory=factory)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [
+                    pool.submit(client.transcribe, self.pcm, RATE)
+                    for _ in range(2)
+                ]
+                values = [future.result(timeout=2) for future in futures]
+        finally:
+            client.close()
+        self.assertEqual(sorted(values), ['one', 'two'])
+        self.assertEqual(len(factory.connections), 2)
+
+
+def make_utterance(payload):
+    now = time.monotonic()
+    return Utterance(
+        pcm=payload,
+        captured_at=now - 0.02,
+        ended_at=now,
+        reason='endpoint',
+        speech_ms=300.0,
+        voiced_blocks=10,
+        last_voiced_at=now,
+        sample_rate=RATE,
+    )
+
+
+class TranscriptionPipelineTests(unittest.TestCase):
+    def test_two_requests_overlap_but_delivery_stays_in_audio_order(self):
+        stop = threading.Event()
+        first_started = threading.Event()
+        second_started = threading.Event()
+        delivered = []
+        delivered_lock = threading.Lock()
+        state_lock = threading.Lock()
+        state = {'active': 0, 'max_active': 0}
+
+        def transcribe(pcm):
+            with state_lock:
+                state['active'] += 1
+                state['max_active'] = max(state['max_active'], state['active'])
+            try:
+                if pcm == b'first':
+                    first_started.set()
+                    if not second_started.wait(2):
+                        raise AssertionError('second request did not overlap')
+                    time.sleep(0.03)
+                else:
+                    second_started.set()
+                    if not first_started.wait(2):
+                        raise AssertionError('first request did not overlap')
+                    time.sleep(0.005)
+                return pcm.decode('ascii')
+            finally:
+                with state_lock:
+                    state['active'] -= 1
+
+        def on_delivered(result):
+            with delivered_lock:
+                delivered.append(result)
+
+        pipeline = TranscriptionPipeline(
+            transcribe, on_delivered, stop, workers=2, capacity=3
+        )
+        try:
+            self.assertEqual(pipeline.submit(make_utterance(b'first')), 1)
+            self.assertEqual(pipeline.submit(make_utterance(b'second')), 2)
+            self.assertTrue(wait_until(lambda: len(delivered) == 2))
+        finally:
+            pipeline.close()
+
+        self.assertEqual(state['max_active'], 2)
+        self.assertEqual([result.sequence for result in delivered], [1, 2])
+        self.assertEqual([result.text for result in delivered], ['first', 'second'])
+        self.assertTrue(all(result.error is None for result in delivered))
+        self.assertTrue(all(result.asr_ms >= 0 for result in delivered))
+        self.assertTrue(all(result.total_ms >= 0 for result in delivered))
+
+    def test_capacity_counts_running_queued_and_awaiting_delivery_items(self):
+        stop = threading.Event()
+        started = threading.Event()
+        release = threading.Event()
+        delivered = []
+
+        def transcribe(pcm):
+            if pcm == b'first':
+                started.set()
+                release.wait(2)
+            return pcm.decode('ascii')
+
+        pipeline = TranscriptionPipeline(
+            transcribe,
+            delivered.append,
+            stop,
+            workers=1,
+            capacity=2,
+        )
+        try:
+            self.assertEqual(pipeline.submit(make_utterance(b'first')), 1)
+            self.assertTrue(started.wait(2))
+            self.assertEqual(pipeline.submit(make_utterance(b'second')), 2)
+            self.assertIsNone(pipeline.submit(make_utterance(b'third')))
+            self.assertEqual(pipeline.queue_depth, 2)
+            release.set()
+            self.assertTrue(wait_until(lambda: len(delivered) == 2))
+        finally:
+            pipeline.close()
+        self.assertEqual([result.text for result in delivered], ['first', 'second'])
+
+    def test_stop_discards_late_result(self):
+        stop = threading.Event()
+        started = threading.Event()
+        release = threading.Event()
+        delivered = []
+
+        def transcribe(pcm):
+            started.set()
+            release.wait(2)
+            return 'late transcript must never be delivered'
+
+        pipeline = TranscriptionPipeline(
+            transcribe,
+            delivered.append,
+            stop,
+            workers=2,
+            capacity=2,
+        )
+        try:
+            self.assertEqual(pipeline.submit(make_utterance(b'audio')), 1)
+            self.assertTrue(started.wait(2))
+            stop.set()
+            release.set()
+            self.assertFalse(wait_until(lambda: bool(delivered), timeout=0.2))
+        finally:
+            pipeline.close()
+        self.assertEqual(delivered, [])
+
+    def test_stop_discards_newer_result_waiting_for_audio_order(self):
+        stop = threading.Event()
+        first_started = threading.Event()
+        second_finished = threading.Event()
+        release_first = threading.Event()
+        delivered = []
+
+        def transcribe(pcm):
+            if pcm == b'first':
+                first_started.set()
+                release_first.wait(2)
+                return 'first'
+            second_finished.set()
+            return 'second finished first'
+
+        pipeline = TranscriptionPipeline(
+            transcribe,
+            delivered.append,
+            stop,
+            workers=2,
+            capacity=3,
+        )
+        try:
+            pipeline.submit(make_utterance(b'first'))
+            self.assertTrue(first_started.wait(2))
+            pipeline.submit(make_utterance(b'second'))
+            self.assertTrue(second_finished.wait(2))
+            time.sleep(0.02)
+            stop.set()
+            release_first.set()
+            self.assertFalse(wait_until(lambda: bool(delivered), timeout=0.2))
+        finally:
+            pipeline.close()
+        self.assertEqual(delivered, [])
+        self.assertEqual(pipeline.dropped_count, 2)
+
+    def test_close_is_bounded_while_network_call_is_blocked(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def transcribe(pcm):
+            started.set()
+            release.wait(5)
+            return 'too late'
+
+        pipeline = TranscriptionPipeline(
+            transcribe,
+            lambda result: None,
+            threading.Event(),
+            workers=2,
+            capacity=2,
+        )
+        pipeline.submit(make_utterance(b'audio'))
+        self.assertTrue(started.wait(2))
+        before = time.monotonic()
+        pipeline.close(timeout=0.2)
+        elapsed = time.monotonic() - before
+        release.set()
+        self.assertLess(elapsed, 1.0)
+
+    def test_errors_are_delivered_with_metadata(self):
+        delivered = []
+
+        def transcribe(pcm):
+            raise ASRError('ASR HTTP 503', status=503)
+
+        pipeline = TranscriptionPipeline(
+            transcribe,
+            delivered.append,
+            threading.Event(),
+            workers=1,
+            capacity=1,
+        )
+        try:
+            pipeline.submit(make_utterance(b'audio'))
+            self.assertTrue(wait_until(lambda: len(delivered) == 1))
+        finally:
+            pipeline.close()
+        result = delivered[0]
+        self.assertEqual(result.text, '')
+        self.assertEqual(result.error_type, 'ASRError')
+        self.assertEqual(result.status, 503)
+        self.assertIsInstance(result.error, ASRError)
+
+
+class MainFlowTests(unittest.TestCase):
+    def test_listener_delivers_once_without_logging_text_or_key(self):
+        secret = 'main-flow-secret-never-log-this'
+        transcript = '打开浏览器'
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = Path(folder)
+            stop_path = runtime / 'continuous.stop'
+            written = []
+
+            class FakeStdin:
+                def write(self, payload):
+                    written.append(bytes(payload))
+                    stop_path.write_text('stop', encoding='utf-8')
+
+                def flush(self):
+                    pass
+
+            class FakeProcess:
+                def __init__(self, *args, **kwargs):
+                    self.stdin = FakeStdin()
+                    self.returncode = None
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.returncode = 0
+
+                def kill(self):
+                    self.returncode = 1
+
+                def wait(self, timeout=None):
+                    return self.returncode
+
+            created_asr = []
+            clock = [1000.0]
+
+            class FakeASRClient:
+                def __init__(self, api_key):
+                    self.api_key = api_key
+                    self.calls = 0
+                    self.closed = False
+                    created_asr.append(self)
+
+                def transcribe(self, pcm, rate):
+                    self.calls += 1
+                    return transcript
+
+                def close(self):
+                    self.closed = True
+
+            fed_blocks = 0
+
+            class FakeInputStream:
+                def __init__(self, **kwargs):
+                    self.callback = kwargs['callback']
+
+                def __enter__(self):
+                    nonlocal fed_blocks
+                    blocks = [SILENCE] * 10 + [alternating_block(1000)] * 20
+                    blocks += [SILENCE] * 20
+                    for block in blocks:
+                        clock[0] += FRAME_SECONDS
+                        self.callback(block, FRAME_SAMPLES, None, None)
+                        fed_blocks += 1
+                    return self
+
+                def __exit__(self, exc_type, exc, traceback):
+                    return False
+
+            fake_sounddevice = types.SimpleNamespace(
+                query_devices=lambda kind: {
+                    'name': 'Synthetic microphone',
+                    'default_samplerate': RATE,
+                },
+                check_input_settings=lambda **kwargs: None,
+                RawInputStream=FakeInputStream,
+            )
+            fake_time = types.SimpleNamespace(
+                strftime=time.strftime,
+                monotonic=lambda: clock[0],
+            )
+            output = io.StringIO()
+
+            with mock.patch('continuous_listen.RUNTIME', runtime), mock.patch(
+                'continuous_listen.STOP', stop_path
+            ), mock.patch('continuous_listen.key', return_value=secret), mock.patch(
+                'continuous_listen.ASRClient', FakeASRClient
+            ), mock.patch(
+                'continuous_listen._acquire_instance_lock',
+                return_value=mock.Mock(close=lambda: None),
+            ), mock.patch(
+                'continuous_listen._release_instance_lock'
+            ), mock.patch(
+                'continuous_listen.subprocess.Popen', FakeProcess
+            ), mock.patch.dict(
+                sys.modules, {'sounddevice': fake_sounddevice}
+            ), mock.patch(
+                'continuous_listen.time', fake_time
+            ), contextlib.redirect_stdout(output):
+                main([])
+
+            logs = output.getvalue()
+            self.assertEqual(fed_blocks, 50)
+            self.assertEqual(created_asr[0].calls, 1)
+            self.assertEqual(written, [(transcript + '\n').encode('utf-8')])
+            self.assertIn('Utterance ready', logs)
+            self.assertIn('speech_end_to_segment_ms=600', logs)
+            self.assertIn('Transcription delivered', logs)
+            self.assertIn('STOPPED: microphone closed', logs)
+            self.assertNotIn(transcript, logs)
+            self.assertNotIn(secret, logs)
 
 
 if __name__ == '__main__':

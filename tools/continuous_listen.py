@@ -1,23 +1,36 @@
 """Local voice segmentation -> DeepSeek ASR -> Auralis's UTF-8 stdin."""
+from __future__ import annotations
+
 import argparse
 import audioop
 from collections import deque
+from dataclasses import dataclass
+import http.client
 import io
 import json
+import math
 import os
 from pathlib import Path
 import queue
+import struct
 import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
+from typing import Optional
+from urllib.parse import urlsplit
 import wave
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / 'runtime' / 'auralis-0.2.0-windows-x64'
 STOP = RUNTIME / 'continuous.stop'
+
+ASR_URL = 'https://api.deepseek.com/v1/tools/asr'
+ASR_TIMEOUT_SECONDS = 40.0
+ASR_BOUNDARY = 'auralis-local-audio-47dc'
+FATAL_ASR_STATUSES = frozenset({401, 402, 403, 404})
+STOP_PHRASES = frozenset({'停止监听', '关闭监听', '退出监听'})
+STOP_PUNCTUATION = ' 　。，、！？!?,.;；:：'
 
 
 def log(message):
@@ -35,7 +48,7 @@ def read_env_key(path):
 
 
 def key():
-    # 用户环境变量优先；随后兼容 runtime 与项目根目录的本地 .env。
+    # Prefer an explicit process environment value, then local runtime .env files.
     value = os.environ.get('DEEPSEEK_API_KEY', '').strip()
     if value:
         return value
@@ -46,63 +59,955 @@ def key():
     raise RuntimeError('Missing DEEPSEEK_API_KEY in the environment or .env')
 
 
-def transcribe(pcm, rate, secret):
-    wav = io.BytesIO()
-    with wave.open(wav, 'wb') as out:
-        out.setnchannels(1)
-        out.setsampwidth(2)
-        out.setframerate(rate)
-        out.writeframes(pcm)
-    boundary = 'auralis-local-audio-47dc'
-    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
-            'filename="speech.wav"\r\nContent-Type: audio/wav\r\n\r\n').encode()
-    body += wav.getvalue() + f'\r\n--{boundary}--\r\n'.encode()
-    request = urllib.request.Request('https://api.deepseek.com/v1/tools/asr', data=body,
-        headers={'Authorization': 'Bearer ' + secret,
-                 'Content-Type': 'multipart/form-data; boundary=' + boundary})
-    with urllib.request.urlopen(request, timeout=40) as response:
-        return json.load(response).get('text', '').strip()
+@dataclass(frozen=True)
+class Utterance:
+    """One bounded speech segment plus metadata that is safe to log."""
+
+    pcm: bytes
+    captured_at: float
+    ended_at: float
+    reason: str
+    speech_ms: float = 0.0
+    voiced_blocks: int = 0
+    last_voiced_at: float = 0.0
+    sample_rate: int = 24000
+
+    @property
+    def segmented_at(self):
+        return self.ended_at
+
+    @property
+    def duration_ms(self):
+        return len(self.pcm) * 1000.0 / (self.sample_rate * 2)
+
+    @property
+    def capture_to_segment_ms(self):
+        return max(0.0, (self.ended_at - self.captured_at) * 1000.0)
+
+    @property
+    def speech_end_to_segment_ms(self):
+        return max(0.0, (self.ended_at - self.last_voiced_at) * 1000.0)
 
 
-class Segmenter:
-    """Keep 300 ms before speech; submit after 900 ms silence or 20 seconds."""
-    def __init__(self, threshold=400):
-        self.threshold = threshold
-        self.pre = deque(maxlen=10)
-        self.active = []
-        self.quiet = 0
-        self.voiced = 0
+class AdaptiveSegmenter:
+    """Segment speech using a room-noise floor and a short trailing endpoint."""
 
-    def feed(self, block):
-        loud = audioop.rms(block, 2) >= self.threshold
-        if not self.active:
-            self.pre.append(block)
-            if not loud:
+    NOISE_FLOOR_ALPHA = 0.03
+    NOISE_FLOOR_LIMIT = 3.0
+    NOISE_THRESHOLD_MULTIPLIER = 1.6
+    STEADY_NOISE_MAX_MULTIPLIER = 2.25
+    STEADY_NOISE_CV_LIMIT = 0.12
+    STEADY_NOISE_RANGE_LIMIT = 0.30
+
+    def __init__(
+        self,
+        threshold=400,
+        *,
+        endpoint_ms=600,
+        pre_roll_ms=300,
+        minimum_speech_ms=240,
+        max_utterance_ms=20000,
+        steady_noise_ms=1800,
+        sample_rate=24000,
+    ):
+        if threshold <= 0:
+            raise ValueError('threshold must be positive')
+        if endpoint_ms <= 0:
+            raise ValueError('endpoint_ms must be positive')
+        if pre_roll_ms < 0:
+            raise ValueError('pre_roll_ms cannot be negative')
+        if minimum_speech_ms <= 0:
+            raise ValueError('minimum_speech_ms must be positive')
+        if max_utterance_ms <= 0:
+            raise ValueError('max_utterance_ms must be positive')
+        if steady_noise_ms <= 0:
+            raise ValueError('steady_noise_ms must be positive')
+        if sample_rate <= 0:
+            raise ValueError('sample_rate must be positive')
+
+        self.minimum_threshold = float(threshold)
+        self.endpoint_ms = float(endpoint_ms)
+        self.pre_roll_ms = float(pre_roll_ms)
+        self.minimum_speech_ms = float(minimum_speech_ms)
+        self.max_utterance_ms = float(max_utterance_ms)
+        self.steady_noise_ms = float(steady_noise_ms)
+        self.sample_rate = int(sample_rate)
+
+        self._pre_roll_samples = int(round(self.sample_rate * self.pre_roll_ms / 1000))
+        self._endpoint_samples = int(math.ceil(self.sample_rate * self.endpoint_ms / 1000))
+        self._minimum_speech_samples = int(
+            math.ceil(self.sample_rate * self.minimum_speech_ms / 1000)
+        )
+        self._max_utterance_samples = int(
+            round(self.sample_rate * self.max_utterance_ms / 1000)
+        )
+        self._steady_noise_samples = int(
+            math.ceil(self.sample_rate * self.steady_noise_ms / 1000)
+        )
+
+        self._noise_floor = 0.0
+        self._threshold = self.minimum_threshold
+        self._pre = deque()
+        self._pre_samples = 0
+        self._active = []
+        self._active_samples = 0
+        self._voiced_samples = 0
+        self._voiced_blocks = 0
+        self._quiet_samples = 0
+        self._voiced_rms = []
+        self._captured_at = 0.0
+        self._last_voiced_at = 0.0
+
+        self.steady_noise_drops = 0
+        self.short_noise_drops = 0
+        self.last_reason = 'silence'
+
+    @property
+    def threshold(self):
+        return self._threshold
+
+    @threshold.setter
+    def threshold(self, value):
+        value = float(value)
+        if value <= 0:
+            raise ValueError('threshold must be positive')
+        self.minimum_threshold = value
+        self._refresh_threshold()
+
+    @property
+    def noise_floor(self):
+        return self._noise_floor
+
+    def _refresh_threshold(self):
+        self._threshold = max(
+            self.minimum_threshold,
+            self._noise_floor * self.NOISE_THRESHOLD_MULTIPLIER,
+        )
+
+    def _observe_quiet_noise(self, rms):
+        limit = self.minimum_threshold * self.NOISE_FLOOR_LIMIT
+        sample = min(max(float(rms), 0.0), limit)
+        self._noise_floor += self.NOISE_FLOOR_ALPHA * (sample - self._noise_floor)
+        self._noise_floor = min(max(self._noise_floor, 0.0), limit)
+        self._refresh_threshold()
+
+    def _remember_pre_roll(self, pcm, rms, captured_at):
+        if self._pre_roll_samples == 0:
+            return
+        samples = len(pcm) // 2
+        self._pre.append((pcm, rms, captured_at))
+        self._pre_samples += samples
+        while self._pre and self._pre_samples > self._pre_roll_samples:
+            dropped, _, _ = self._pre.popleft()
+            self._pre_samples -= len(dropped) // 2
+
+    def _clear_pre_roll(self):
+        self._pre.clear()
+        self._pre_samples = 0
+
+    def _start_active_from_pre_roll(self, captured_at):
+        items = list(self._pre)
+        self._active = items
+        self._active_samples = self._pre_samples
+        self._captured_at = items[0][2] if items else captured_at
+        self._clear_pre_roll()
+        self._voiced_samples = 0
+        self._voiced_blocks = 0
+        self._quiet_samples = 0
+        self._voiced_rms = []
+        self._last_voiced_at = captured_at
+
+    def _clear_active(self):
+        self._active = []
+        self._active_samples = 0
+        self._voiced_samples = 0
+        self._voiced_blocks = 0
+        self._quiet_samples = 0
+        self._voiced_rms = []
+        self._captured_at = 0.0
+        self._last_voiced_at = 0.0
+
+    def _is_steady_noise(self):
+        if self._voiced_samples < self._steady_noise_samples:
+            return False
+        if len(self._voiced_rms) < 8:
+            return False
+        mean = sum(self._voiced_rms) / len(self._voiced_rms)
+        if mean <= 0:
+            return True
+        if mean > self.minimum_threshold * self.STEADY_NOISE_MAX_MULTIPLIER:
+            return False
+        variance = sum((value - mean) ** 2 for value in self._voiced_rms) / len(
+            self._voiced_rms
+        )
+        coefficient = math.sqrt(variance) / mean
+        spread = (max(self._voiced_rms) - min(self._voiced_rms)) / mean
+        return (
+            coefficient <= self.STEADY_NOISE_CV_LIMIT
+            and spread <= self.STEADY_NOISE_RANGE_LIMIT
+        )
+
+    def _absorb_steady_noise(self):
+        mean = sum(self._voiced_rms) / len(self._voiced_rms)
+        limit = self.minimum_threshold * self.NOISE_FLOOR_LIMIT
+        self._noise_floor = min(max(self._noise_floor, mean), limit)
+        self._refresh_threshold()
+        self.steady_noise_drops += 1
+        self.last_reason = 'steady-noise'
+        self._clear_active()
+
+    def _finish_active(self, reason, ended_at):
+        pcm = b''.join(item[0] for item in self._active)
+        max_bytes = self._max_utterance_samples * 2
+        if len(pcm) > max_bytes:
+            pcm = pcm[:max_bytes]
+        voiced_samples = min(self._voiced_samples, len(pcm) // 2)
+        speech_ms = voiced_samples * 1000.0 / self.sample_rate
+        utterance = Utterance(
+            pcm=pcm,
+            captured_at=self._captured_at,
+            ended_at=ended_at,
+            reason=reason,
+            speech_ms=speech_ms,
+            voiced_blocks=self._voiced_blocks,
+            last_voiced_at=self._last_voiced_at,
+            sample_rate=self.sample_rate,
+        )
+        enough_speech = voiced_samples >= self._minimum_speech_samples
+        self._clear_active()
+        if enough_speech:
+            self.last_reason = reason
+            return utterance
+        self.short_noise_drops += 1
+        self.last_reason = 'too-short'
+        return None
+
+    def feed(self, block, captured_at=None):
+        pcm = bytes(block)
+        if not pcm or len(pcm) % 2:
+            raise ValueError('audio blocks must contain non-empty 16-bit PCM')
+        timestamp = time.monotonic() if captured_at is None else float(captured_at)
+        rms = audioop.rms(pcm, 2)
+        samples = len(pcm) // 2
+
+        if not self._active:
+            if rms < self._threshold:
+                self._observe_quiet_noise(rms)
+                self._remember_pre_roll(pcm, rms, timestamp)
                 return None
-            self.active = list(self.pre)
-            self.pre.clear()
+            self._start_active_from_pre_roll(timestamp)
+
+        self._active.append((pcm, rms, timestamp))
+        self._active_samples += samples
+        if rms >= self._threshold:
+            self._voiced_blocks += 1
+            self._voiced_samples += samples
+            self._quiet_samples = 0
+            self._voiced_rms.append(rms)
+            self._last_voiced_at = timestamp
         else:
-            self.active.append(block)
-        self.voiced += int(loud)
-        self.quiet = 0 if loud else self.quiet + 1
-        if self.quiet >= 30 or len(self.active) >= 667:
-            result = b''.join(self.active) if self.voiced >= 8 else None
-            self.active, self.quiet, self.voiced = [], 0, 0
-            return result
+            self._quiet_samples += samples
+
+        if self._is_steady_noise():
+            self._absorb_steady_noise()
+            return None
+        if self._quiet_samples >= self._endpoint_samples:
+            return self._finish_active('endpoint', timestamp)
+        if self._active_samples >= self._max_utterance_samples:
+            return self._finish_active('max-utterance', timestamp)
         return None
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--probe', action='store_true')
-    args = parser.parse_args()
-    secret = key()
-    if args.probe:
-        text = transcribe(bytes(24000 * 2), 24000, secret)
-        log(f'ASR API OK; silence transcript length={len(text)}')
-        return
-    import sounddevice as sd
-    import msvcrt
+class Segmenter:
+    """Backward-compatible byte-returning wrapper around AdaptiveSegmenter."""
+
+    def __init__(
+        self,
+        threshold=400,
+        *,
+        endpoint_ms=600,
+        pre_roll_ms=300,
+        minimum_speech_ms=240,
+        max_utterance_ms=20000,
+        steady_noise_ms=1800,
+        sample_rate=24000,
+    ):
+        self.adaptive = AdaptiveSegmenter(
+            threshold,
+            endpoint_ms=endpoint_ms,
+            pre_roll_ms=pre_roll_ms,
+            minimum_speech_ms=minimum_speech_ms,
+            max_utterance_ms=max_utterance_ms,
+            steady_noise_ms=steady_noise_ms,
+            sample_rate=sample_rate,
+        )
+
+    @property
+    def threshold(self):
+        return self.adaptive.threshold
+
+    @threshold.setter
+    def threshold(self, value):
+        self.adaptive.threshold = value
+
+    @property
+    def noise_floor(self):
+        return self.adaptive.noise_floor
+
+    @property
+    def steady_noise_drops(self):
+        return self.adaptive.steady_noise_drops
+
+    @property
+    def short_noise_drops(self):
+        return self.adaptive.short_noise_drops
+
+    @property
+    def last_reason(self):
+        return self.adaptive.last_reason
+
+    def feed(self, block, captured_at=None):
+        utterance = self.adaptive.feed(block, captured_at=captured_at)
+        return utterance.pcm if utterance is not None else None
+
+
+class ASRError(RuntimeError):
+    """A sanitized ASR failure suitable for metadata-only logging."""
+
+    def __init__(self, message, status=None):
+        self.status = status
+        super().__init__(message)
+
+
+@dataclass(frozen=True)
+class _Task:
+    sequence: int
+    utterance: Utterance
+    submitted_at: float
+
+
+@dataclass(frozen=True)
+class _PendingResult:
+    sequence: int
+    utterance: Utterance
+    text: str
+    error: Optional[Exception]
+    error_type: Optional[str]
+    status: Optional[int]
+    submitted_at: float
+    started_at: float
+    finished_at: float
+
+
+@dataclass(frozen=True)
+class TranscriptionResult:
+    sequence: int
+    utterance: Utterance
+    text: str
+    error: Optional[Exception]
+    error_type: Optional[str]
+    status: Optional[int]
+    submitted_at: float
+    started_at: float
+    finished_at: float
+    delivered_at: float
+    queue_wait_ms: float
+    asr_ms: float
+    delivery_delay_ms: float
+    total_ms: float
+
+
+class TranscriptionPipeline:
+    """Run bounded ASR work concurrently and deliver results in input order."""
+
+    def __init__(
+        self,
+        transcribe,
+        on_delivered,
+        stop=None,
+        *,
+        workers=2,
+        capacity=3,
+    ):
+        if workers < 1:
+            raise ValueError('workers must be at least 1')
+        if capacity < 1:
+            raise ValueError('capacity must be at least 1')
+        if not callable(transcribe) or not callable(on_delivered):
+            raise TypeError('transcribe and on_delivered must be callable')
+
+        self._transcribe = transcribe
+        self._on_delivered = on_delivered
+        self._stop = stop
+        self.workers = int(workers)
+        self.capacity = int(capacity)
+
+        self._work = queue.Queue(maxsize=self.capacity)
+        self._condition = threading.Condition()
+        self._delivery_gate = threading.Lock()
+        self._closed = False
+        self._started = False
+        self._next_sequence = 1
+        self._next_delivery = 1
+        self._in_flight = 0
+        self._pending = {}
+        self._threads = []
+        self._delivery_thread = None
+        self.delivered_count = 0
+        self.dropped_count = 0
+        self.callback_errors = 0
+
+    @property
+    def in_flight(self):
+        with self._condition:
+            return self._in_flight
+
+    @property
+    def queue_depth(self):
+        return self.in_flight
+
+    def _is_stopped(self):
+        if self._closed:
+            return True
+        if self._stop is None:
+            return False
+        try:
+            if hasattr(self._stop, 'is_set'):
+                return bool(self._stop.is_set())
+            return bool(self._stop())
+        except Exception:
+            return True
+
+    def start(self):
+        with self._condition:
+            if self._closed:
+                raise RuntimeError('transcription pipeline is closed')
+            if self._started:
+                return self
+            self._started = True
+            self._delivery_thread = threading.Thread(
+                name='auralis-ordered-delivery',
+                target=self._delivery_loop,
+                daemon=True,
+            )
+            self._threads.append(self._delivery_thread)
+            for index in range(self.workers):
+                thread = threading.Thread(
+                    name=f'auralis-asr-{index + 1}',
+                    target=self._worker_loop,
+                    daemon=True,
+                )
+                self._threads.append(thread)
+            for thread in self._threads:
+                thread.start()
+        return self
+
+    def submit(self, utterance):
+        if not isinstance(utterance, Utterance):
+            raise TypeError('submit expects an Utterance')
+        if not self._started:
+            try:
+                self.start()
+            except RuntimeError:
+                return None
+        with self._condition:
+            if self._closed or self._is_stopped():
+                return None
+            if self._in_flight >= self.capacity:
+                return None
+            sequence = self._next_sequence
+            self._next_sequence += 1
+            self._in_flight += 1
+            task = _Task(sequence, utterance, time.monotonic())
+            try:
+                self._work.put_nowait(task)
+            except queue.Full:
+                self._in_flight -= 1
+                self._next_sequence -= 1
+                return None
+            return self._in_flight
+
+    def _worker_loop(self):
+        while True:
+            if self._is_stopped():
+                return
+            try:
+                task = self._work.get(timeout=0.05)
+            except queue.Empty:
+                continue
+
+            if self._is_stopped():
+                self._dropped(task.sequence, queued=True)
+                self._work.task_done()
+                continue
+
+            started_at = time.monotonic()
+            text = ''
+            error = None
+            error_type = None
+            status = None
+            try:
+                text = self._transcribe(task.utterance.pcm)
+                if not isinstance(text, str):
+                    raise TypeError('transcription callback must return str')
+            except Exception as exc:
+                error = exc
+                error_type = type(exc).__name__
+                status = getattr(exc, 'status', None)
+            finished_at = time.monotonic()
+
+            with self._condition:
+                if self._closed or self._is_stopped():
+                    self._dropped_locked(task.sequence)
+                else:
+                    self._pending[task.sequence] = _PendingResult(
+                        sequence=task.sequence,
+                        utterance=task.utterance,
+                        text='' if error is not None else text.strip(),
+                        error=error,
+                        error_type=error_type,
+                        status=status,
+                        submitted_at=task.submitted_at,
+                        started_at=started_at,
+                        finished_at=finished_at,
+                    )
+                    self._condition.notify_all()
+            self._work.task_done()
+
+    def _dropped(self, sequence, queued=False):
+        with self._condition:
+            self._dropped_locked(sequence, queued=queued)
+
+    def _dropped_locked(self, sequence, queued=False):
+        if self._closed:
+            return
+        self.dropped_count += 1
+        self._in_flight = max(0, self._in_flight - 1)
+        if sequence == self._next_delivery:
+            self._next_delivery += 1
+        self._condition.notify_all()
+
+    def _cancel_pending_locked(self):
+        if self._pending:
+            dropped = len(self._pending)
+            self.dropped_count += dropped
+            self._in_flight = max(0, self._in_flight - dropped)
+            self._pending.clear()
+
+    def _delivery_loop(self):
+        while True:
+            with self._condition:
+                while True:
+                    if self._closed or self._is_stopped():
+                        self._cancel_pending_locked()
+                        return
+                    pending = self._pending.pop(self._next_delivery, None)
+                    if pending is not None:
+                        break
+                    self._condition.wait(timeout=0.05)
+
+            delivery_started = time.monotonic()
+            asr_ms = max(0.0, (pending.finished_at - pending.started_at) * 1000.0)
+            queue_wait_ms = max(
+                0.0, (pending.started_at - pending.submitted_at) * 1000.0
+            )
+            delivery_delay_ms = max(
+                0.0, (delivery_started - pending.finished_at) * 1000.0
+            )
+            total_ms = max(
+                0.0, (delivery_started - pending.utterance.ended_at) * 1000.0
+            )
+
+            with self._delivery_gate:
+                if self._closed or self._is_stopped():
+                    with self._condition:
+                        self.dropped_count += 1
+                        self._in_flight = max(0, self._in_flight - 1)
+                        self._condition.notify_all()
+                    return
+                result = TranscriptionResult(
+                    sequence=pending.sequence,
+                    utterance=pending.utterance,
+                    text=pending.text,
+                    error=pending.error,
+                    error_type=pending.error_type,
+                    status=pending.status,
+                    submitted_at=pending.submitted_at,
+                    started_at=pending.started_at,
+                    finished_at=pending.finished_at,
+                    delivered_at=delivery_started,
+                    queue_wait_ms=queue_wait_ms,
+                    asr_ms=asr_ms,
+                    delivery_delay_ms=delivery_delay_ms,
+                    total_ms=total_ms,
+                )
+                try:
+                    self._on_delivered(result)
+                except Exception:
+                    self.callback_errors += 1
+
+            with self._condition:
+                self.delivered_count += 1
+                self._in_flight = max(0, self._in_flight - 1)
+                self._next_delivery += 1
+                self._condition.notify_all()
+
+    def close(self, timeout=0.3):
+        if self._stop is not None and hasattr(self._stop, 'set'):
+            self._stop.set()
+        with self._condition:
+            if not self._closed:
+                self._closed = True
+                self._cancel_pending_locked()
+                self._in_flight = 0
+                self._condition.notify_all()
+        while True:
+            try:
+                self._work.get_nowait()
+            except queue.Empty:
+                break
+            else:
+                self._work.task_done()
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        for thread in self._threads:
+            if thread is threading.current_thread():
+                continue
+            remaining = max(0.0, deadline - time.monotonic())
+            thread.join(timeout=remaining)
+
+
+class ASRClient:
+    """DeepSeek ASR over reusable, reconnectable HTTP connections."""
+
+    _RETRYABLE = (
+        http.client.RemoteDisconnected,
+        http.client.BadStatusLine,
+        http.client.IncompleteRead,
+        ConnectionResetError,
+        ConnectionAbortedError,
+        BrokenPipeError,
+    )
+
+    def __init__(
+        self,
+        secret,
+        *,
+        url=ASR_URL,
+        timeout=ASR_TIMEOUT_SECONDS,
+        connection_factory=None,
+        ssl_context=None,
+    ):
+        if not secret:
+            raise ValueError('DeepSeek API key is required')
+        parsed = urlsplit(url)
+        if parsed.scheme != 'https' or not parsed.hostname:
+            raise ValueError('ASR url must be an https URL')
+
+        self._secret = secret
+        self.host = parsed.hostname
+        self.port = parsed.port or 443
+        self.path = parsed.path or '/'
+        if parsed.query:
+            self.path += '?' + parsed.query
+        self.timeout = float(timeout)
+        self._connection_factory = connection_factory
+        self._ssl_context = ssl_context
+        self._local = threading.local()
+        self._connections = set()
+        self._connections_lock = threading.Lock()
+        self._closed = False
+
+    @staticmethod
+    def build_multipart(pcm, rate):
+        wav = io.BytesIO()
+        with wave.open(wav, 'wb') as output:
+            output.setnchannels(1)
+            output.setsampwidth(2)
+            output.setframerate(int(rate))
+            output.writeframes(bytes(pcm))
+        prefix = (
+            f'--{ASR_BOUNDARY}\r\n'
+            'Content-Disposition: form-data; name="file"; '
+            'filename="speech.wav"\r\n'
+            'Content-Type: audio/wav\r\n\r\n'
+        ).encode('ascii')
+        suffix = f'\r\n--{ASR_BOUNDARY}--\r\n'.encode('ascii')
+        return prefix + wav.getvalue() + suffix
+
+    def _safe_error(self, error):
+        # Exception text from lower layers may contain request bytes or response
+        # fragments. Keep only the stable exception class in diagnostics.
+        return f'ASR connection failed ({type(error).__name__})'
+
+    def _open_connection(self):
+        with self._connections_lock:
+            if self._closed:
+                raise ASRError('ASR client is closed')
+        if self._connection_factory is not None:
+            connection = self._connection_factory(self.host, self.port, self.timeout)
+        else:
+            connection = http.client.HTTPSConnection(
+                self.host,
+                self.port,
+                timeout=self.timeout,
+                context=self._ssl_context,
+            )
+        with self._connections_lock:
+            if self._closed:
+                connection.close()
+                raise ASRError('ASR client is closed')
+            self._connections.add(connection)
+        return connection
+
+    def _get_connection(self):
+        connection = getattr(self._local, 'connection', None)
+        if connection is None:
+            connection = self._open_connection()
+            self._local.connection = connection
+        return connection
+
+    def _drop_connection(self, connection):
+        if getattr(self._local, 'connection', None) is connection:
+            self._local.connection = None
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
+        with self._connections_lock:
+            self._connections.discard(connection)
+
+    def transcribe(self, pcm, rate):
+        body = self.build_multipart(pcm, rate)
+        headers = {
+            'Authorization': 'Bearer ' + self._secret,
+            'Content-Type': f'multipart/form-data; boundary={ASR_BOUNDARY}',
+            'Content-Length': str(len(body)),
+            'Connection': 'keep-alive',
+        }
+
+        for attempt in range(2):
+            connection = None
+            try:
+                connection = self._get_connection()
+                connection.request('POST', self.path, body=body, headers=headers)
+                response = connection.getresponse()
+                status = int(response.status)
+                raw = response.read()
+                will_close = bool(getattr(response, 'will_close', False))
+                if will_close:
+                    self._drop_connection(connection)
+                if status < 200 or status >= 300:
+                    raise ASRError(f'ASR HTTP {status}', status=status)
+                try:
+                    payload = json.loads(raw.decode('utf-8'))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    raise ASRError(
+                        'Invalid JSON response from ASR', status=status
+                    ) from None
+                if not isinstance(payload, dict):
+                    raise ASRError(
+                        'Invalid JSON response from ASR', status=status
+                    )
+                text = payload.get('text', '')
+                if text is None:
+                    text = ''
+                if not isinstance(text, str):
+                    raise ASRError('ASR response text is invalid', status=status)
+                return text.strip()
+            except ASRError:
+                raise
+            except self._RETRYABLE as error:
+                self._drop_connection(connection)
+                if attempt == 0:
+                    continue
+                raise ASRError(self._safe_error(error)) from None
+            except (OSError, http.client.HTTPException) as error:
+                self._drop_connection(connection)
+                raise ASRError(self._safe_error(error)) from None
+        raise ASRError('ASR request failed')
+
+    def close(self):
+        with self._connections_lock:
+            self._closed = True
+            connections = list(self._connections)
+            self._connections.clear()
+        for connection in connections:
+            try:
+                connection.close()
+            except Exception:
+                pass
+        self._local.connection = None
+
+
+def transcribe(pcm, rate, secret):
+    """Compatibility helper for one standalone transcription."""
+
+    client = ASRClient(secret)
+    try:
+        return client.transcribe(pcm, rate)
+    finally:
+        client.close()
+
+
+def is_stop_phrase(text):
+    normalized = ''.join(text.split()).strip(STOP_PUNCTUATION)
+    return normalized in STOP_PHRASES
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description='Continuous microphone -> DeepSeek ASR -> Auralis stdin'
+    )
+    parser.add_argument('--probe', action='store_true', help='test DeepSeek ASR once')
+    parser.add_argument(
+        '--benchmark',
+        action='store_true',
+        help='run the offline synthetic 30-second segmentation benchmark',
+    )
+    parser.add_argument(
+        '--benchmark-seconds',
+        type=float,
+        default=30.0,
+        help='synthetic benchmark duration (default: 30)',
+    )
+    parser.add_argument(
+        '--endpoint-ms',
+        type=int,
+        default=600,
+        help='trailing quiet needed to submit speech (default: 600)',
+    )
+    parser.add_argument(
+        '--threshold',
+        type=int,
+        default=400,
+        help='minimum PCM RMS speech threshold (default: 400)',
+    )
+    parser.add_argument(
+        '--pre-roll-ms',
+        type=int,
+        default=300,
+        help='audio kept before detected speech (default: 300)',
+    )
+    parser.add_argument(
+        '--steady-noise-ms',
+        type=int,
+        default=1800,
+        help='sustained stationary noise absorbed after this duration (default: 1800)',
+    )
+    parser.add_argument(
+        '--workers',
+        type=int,
+        default=2,
+        help='concurrent ASR workers (default: 2)',
+    )
+    parser.add_argument(
+        '--queue-size',
+        type=int,
+        default=3,
+        help='maximum queued, running, or awaiting-delivery utterances (default: 3)',
+    )
+    return parser
+
+
+def _alternating_block(samples, amplitude):
+    value = max(-32768, min(32767, int(round(amplitude))))
+    half = samples // 2
+    pattern = struct.pack('<hh', value, -value)
+    block = pattern * half
+    if samples % 2:
+        block += struct.pack('<h', value)
+    return block
+
+
+def run_synthetic_benchmark(seconds=30.0, rate=24000):
+    """Exercise endpointing and steady-noise escape without network or audio I/O."""
+
+    seconds = float(seconds)
+    rate = int(rate)
+    if seconds <= 0 or seconds > 300:
+        raise ValueError('benchmark seconds must be between 0 and 300')
+    frame_samples = max(1, int(rate * 0.03))
+    frame_seconds = frame_samples / rate
+    total_blocks = int(round(seconds / frame_seconds))
+    segmenter = AdaptiveSegmenter(sample_rate=rate)
+    silence = bytes(frame_samples * 2)
+    peak_threshold = segmenter.threshold
+
+    voice_windows = (
+        (30, 50),
+        (234, 254),
+        (434, 460),
+        (700, 720),
+    )
+    fan_window = (133, 233)
+    short_noise_window = (300, 303)
+    utterances = []
+
+    for index in range(total_blocks):
+        timestamp = index * frame_seconds
+        amplitude = 0.0
+        if fan_window[0] <= index < fan_window[1]:
+            amplitude = 536.0 + 16.0 * math.sin(2.0 * math.pi * index / 17.0)
+        elif short_noise_window[0] <= index < short_noise_window[1]:
+            amplitude = 1200.0
+        for start, end in voice_windows:
+            if start <= index < end:
+                amplitude = 1500.0 + 350.0 * math.sin(
+                    2.0 * math.pi * index / 8.0
+                )
+                break
+        block = silence if amplitude == 0 else _alternating_block(frame_samples, amplitude)
+        utterance = segmenter.feed(block, captured_at=timestamp)
+        peak_threshold = max(peak_threshold, segmenter.threshold)
+        if utterance is not None:
+            utterances.append(
+                {
+                    'submitted_at_s': round(utterance.ended_at, 3),
+                    'reason': utterance.reason,
+                    'audio_ms': round(utterance.duration_ms, 1),
+                    'speech_ms': round(utterance.speech_ms, 1),
+                    'speech_end_to_segment_ms': round(
+                        utterance.speech_end_to_segment_ms, 1
+                    ),
+                    'capture_to_segment_ms': round(
+                        utterance.capture_to_segment_ms, 1
+                    ),
+                }
+            )
+
+    return {
+        'duration_s': round(total_blocks * frame_seconds, 3),
+        'sample_rate': rate,
+        'blocks': total_blocks,
+        'utterances': utterances,
+        'steady_noise_drops': segmenter.steady_noise_drops,
+        'short_noise_drops': segmenter.short_noise_drops,
+        'peak_threshold': round(peak_threshold, 1),
+        'final_threshold': round(segmenter.threshold, 1),
+        'final_noise_floor': round(segmenter.noise_floor, 1),
+    }
+
+
+def _validate_args(parser, args):
+    if args.endpoint_ms <= 0:
+        parser.error('--endpoint-ms must be positive')
+    if args.threshold <= 0:
+        parser.error('--threshold must be positive')
+    if args.pre_roll_ms < 0:
+        parser.error('--pre-roll-ms cannot be negative')
+    if args.steady_noise_ms <= 0:
+        parser.error('--steady-noise-ms must be positive')
+    if args.workers < 1 or args.workers > 8:
+        parser.error('--workers must be between 1 and 8')
+    if args.queue_size < 1:
+        parser.error('--queue-size must be positive')
+    if args.benchmark_seconds <= 0 or args.benchmark_seconds > 300:
+        parser.error('--benchmark-seconds must be between 0 and 300')
+
+
+def _acquire_instance_lock(msvcrt):
     instance_lock = (RUNTIME / 'continuous.lock').open('a+b')
     instance_lock.seek(0)
     instance_lock.write(b'0')
@@ -111,100 +1016,273 @@ def main():
     try:
         msvcrt.locking(instance_lock.fileno(), msvcrt.LK_NBLCK, 1)
     except OSError:
+        instance_lock.close()
         raise RuntimeError('A continuous listener is already running') from None
-    STOP.unlink(missing_ok=True)
-    device = sd.query_devices(kind='input')
-    rate = int(device['default_samplerate'])
-    sd.check_input_settings(channels=1, dtype='int16', samplerate=rate)
-    chunks = queue.Queue(maxsize=100)
-    utterances = queue.Queue(maxsize=3)
-    done = threading.Event()
-    child = None
-    child_log = (RUNTIME / 'continuous.agent.log').open('w', encoding='utf-8')
-    try:
-        child = subprocess.Popen([str(RUNTIME / 'auralis.exe'), 'run', '--start', '--execute'],
-            cwd=RUNTIME, stdin=subprocess.PIPE, stdout=child_log, stderr=subprocess.STDOUT)
+    return instance_lock
 
-        def worker():
-            while not done.is_set():
-                try:
-                    pcm = utterances.get(timeout=0.2)
-                except queue.Empty:
-                    continue
-                try:
-                    text = transcribe(pcm, rate, secret)
+
+def _release_instance_lock(msvcrt, instance_lock):
+    try:
+        instance_lock.seek(0)
+        msvcrt.locking(instance_lock.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+    finally:
+        instance_lock.close()
+
+
+def _terminate_child(child):
+    if child is None or child.poll() is not None:
+        return
+    child.terminate()
+    try:
+        child.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait(timeout=5)
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    _validate_args(parser, args)
+
+    if args.benchmark:
+        print(json.dumps(run_synthetic_benchmark(args.benchmark_seconds), indent=2))
+        return
+
+    secret = key()
+    asr = ASRClient(secret)
+    try:
+        if args.probe:
+            text = asr.transcribe(bytes(24000 * 2), 24000)
+            log(f'ASR API OK; silence transcript length={len(text)}')
+            return
+
+        import sounddevice as sd
+        import msvcrt
+
+        instance_lock = _acquire_instance_lock(msvcrt)
+        try:
+            done = threading.Event()
+            delivery_lock = threading.Lock()
+            child = None
+            pipeline = None
+            child_log = None
+            dropped_audio_blocks = 0
+            try:
+                STOP.unlink(missing_ok=True)
+                device = sd.query_devices(kind='input')
+                rate = int(device['default_samplerate'])
+                sd.check_input_settings(
+                    channels=1, dtype='int16', samplerate=rate
+                )
+                chunks = queue.Queue(maxsize=100)
+                child_log = (RUNTIME / 'continuous.agent.log').open(
+                    'w', encoding='utf-8'
+                )
+                child = subprocess.Popen(
+                    [str(RUNTIME / 'auralis.exe'), 'run', '--start', '--execute'],
+                    cwd=RUNTIME,
+                    stdin=subprocess.PIPE,
+                    stdout=child_log,
+                    stderr=subprocess.STDOUT,
+                )
+
+                def deliver(result):
                     if done.is_set() or STOP.exists():
                         return
-                    if not text:
-                        log('No speech recognized; listening continues')
-                        continue
-                    if text.strip(' 。！!，,') in ('停止监听', '关闭监听', '退出监听'):
-                        log('Voice stop requested')
-                        done.set()
+                    if result.error is not None:
+                        if result.status in FATAL_ASR_STATUSES:
+                            log(
+                                'ASR HTTP '
+                                f'{result.status}; stopping listener '
+                                f'(asr_ms={result.asr_ms:.0f}, '
+                                f'delivery_delay_ms='
+                                f'{result.delivery_delay_ms:.0f}, '
+                                f'total_ms={result.total_ms:.0f})'
+                            )
+                            done.set()
+                        else:
+                            log(
+                                f'Transcription failed '
+                                f'(error={result.error_type or "unknown"}, '
+                                f'status={result.status}, '
+                                f'asr_ms={result.asr_ms:.0f}, '
+                                f'delivery_delay_ms='
+                                f'{result.delivery_delay_ms:.0f}, '
+                                f'total_ms={result.total_ms:.0f}); '
+                                'listening continues'
+                            )
                         return
-                    child.stdin.write((' '.join(text.splitlines()) + '\n').encode('utf-8'))
-                    child.stdin.flush()
-                    log(f'Transcription delivered ({len(text)} characters)')
-                except urllib.error.HTTPError as error:
-                    log(f'ASR HTTP {error.code}; listening continues')
-                    if error.code in (401, 402, 403, 404):
+
+                    compact = ' '.join(result.text.splitlines()).strip()
+                    if not compact:
+                        log(
+                            'No speech recognized '
+                            f'(asr_ms={result.asr_ms:.0f}, '
+                            f'total_ms={result.total_ms:.0f}); '
+                            'listening continues'
+                        )
+                        return
+                    if is_stop_phrase(compact):
                         done.set()
-                except Exception as error:
-                    log(f'Transcription failed ({type(error).__name__}); listening continues')
+                        log('Voice stop requested')
+                        return
 
-        threading.Thread(target=worker, daemon=True).start()
+                    with delivery_lock:
+                        if done.is_set() or STOP.exists():
+                            return
+                        try:
+                            child.stdin.write((compact + '\n').encode('utf-8'))
+                            child.stdin.flush()
+                        except (BrokenPipeError, OSError):
+                            log('Auralis stdin closed; stopping listener')
+                            done.set()
+                            return
+                    log(
+                        f'Transcription delivered '
+                        f'(characters={len(compact)}, sequence={result.sequence}, '
+                        f'queue_wait_ms={result.queue_wait_ms:.0f}, '
+                        f'asr_ms={result.asr_ms:.0f}, '
+                        f'delivery_delay_ms={result.delivery_delay_ms:.0f}, '
+                        f'total_ms={result.total_ms:.0f}, '
+                        f'queue_depth={max(0, pipeline.in_flight - 1)})'
+                    )
 
-        def callback(indata, frames, timing, status):
-            try:
-                chunks.put_nowait(bytes(indata))
-            except queue.Full:
-                pass
+                def transcribe_audio(pcm):
+                    return asr.transcribe(pcm, rate)
 
-        segmenter = Segmenter()
-        with sd.RawInputStream(samplerate=rate, blocksize=int(rate * .03),
-                               channels=1, dtype='int16', callback=callback):
-            log(f'LISTENING: {device["name"]}, {rate} Hz; execute mode')
-            log('Speak normally; pause 0.9 seconds to submit. Say 停止监听 to exit.')
-            last_health = time.monotonic()
-            peak_rms = 0
-            while not done.is_set() and not STOP.exists():
-                if child.poll() is not None:
-                    raise RuntimeError('Auralis exited; see continuous.agent.log')
-                try:
-                    block = chunks.get(timeout=.2)
-                except queue.Empty:
-                    continue
-                peak_rms = max(peak_rms, audioop.rms(block, 2))
-                utterance = segmenter.feed(block)
-                if utterance:
+                pipeline = TranscriptionPipeline(
+                    transcribe_audio,
+                    deliver,
+                    stop=done,
+                    workers=args.workers,
+                    capacity=args.queue_size,
+                )
+                pipeline.start()
+
+                def callback(indata, frames, timing, status):
+                    nonlocal dropped_audio_blocks
                     try:
-                        utterances.put_nowait(utterance)
-                        log(f'Speech detected ({len(utterance) / (rate * 2):.1f}s); transcribing')
+                        chunks.put_nowait((bytes(indata), time.monotonic()))
                     except queue.Full:
-                        log('Transcription queue full; this utterance was skipped')
-                if time.monotonic() - last_health >= 10:
-                    log(f'Microphone active; peak RMS={peak_rms}, threshold={segmenter.threshold}')
-                    last_health, peak_rms = time.monotonic(), 0
+                        dropped_audio_blocks += 1
+
+                segmenter = AdaptiveSegmenter(
+                    threshold=args.threshold,
+                    endpoint_ms=args.endpoint_ms,
+                    pre_roll_ms=args.pre_roll_ms,
+                    steady_noise_ms=args.steady_noise_ms,
+                    sample_rate=rate,
+                )
+                with sd.RawInputStream(
+                    samplerate=rate,
+                    blocksize=max(1, int(rate * 0.03)),
+                    channels=1,
+                    dtype='int16',
+                    callback=callback,
+                ):
+                    log(f'LISTENING: {device["name"]}, {rate} Hz; execute mode')
+                    log(
+                        f'Speak normally; pause about {args.endpoint_ms / 1000:.1f} '
+                        'seconds to submit. Say 停止监听 to exit.'
+                    )
+                    last_health = time.monotonic()
+                    peak_rms = 0
+                    while not done.is_set() and not STOP.exists():
+                        if child.poll() is not None:
+                            raise RuntimeError(
+                                'Auralis exited; see continuous.agent.log'
+                            )
+                        try:
+                            block, captured_at = chunks.get(timeout=0.2)
+                        except queue.Empty:
+                            continue
+                        peak_rms = max(peak_rms, audioop.rms(block, 2))
+                        previous_steady = segmenter.steady_noise_drops
+                        previous_short = segmenter.short_noise_drops
+                        utterance = segmenter.feed(
+                            block, captured_at=captured_at
+                        )
+                        if segmenter.steady_noise_drops > previous_steady:
+                            log(
+                                f'Steady noise absorbed '
+                                f'(drops={segmenter.steady_noise_drops}, '
+                                f'noise_floor={segmenter.noise_floor:.0f}, '
+                                f'threshold={segmenter.threshold:.0f})'
+                            )
+                        if segmenter.short_noise_drops > previous_short:
+                            log(
+                                f'Too-short sound discarded '
+                                f'(drops={segmenter.short_noise_drops})'
+                            )
+                        if utterance is not None:
+                            depth = pipeline.submit(utterance)
+                            if depth is None:
+                                log(
+                                    f'Utterance skipped '
+                                    f'(reason=queue-full, '
+                                    f'speech_ms={utterance.speech_ms:.0f}, '
+                                    f'audio_ms={utterance.duration_ms:.0f}, '
+                                    f'speech_end_to_segment_ms='
+                                    f'{utterance.speech_end_to_segment_ms:.0f}, '
+                                    f'capacity={args.queue_size})'
+                                )
+                            else:
+                                log(
+                                    f'Utterance ready '
+                                    f'(reason={utterance.reason}, '
+                                    f'speech_ms={utterance.speech_ms:.0f}, '
+                                    f'audio_ms={utterance.duration_ms:.0f}, '
+                                    f'speech_end_to_segment_ms='
+                                    f'{utterance.speech_end_to_segment_ms:.0f}, '
+                                    f'capture_to_segment_ms='
+                                    f'{utterance.capture_to_segment_ms:.0f}, '
+                                    f'queue_depth={depth})'
+                                )
+                        if time.monotonic() - last_health >= 10:
+                            log(
+                                f'Microphone active; peak_rms={peak_rms}, '
+                                f'threshold={segmenter.threshold:.0f}, '
+                                f'noise_floor={segmenter.noise_floor:.0f}, '
+                                f'dropped_audio_blocks={dropped_audio_blocks}'
+                            )
+                            last_health, peak_rms = time.monotonic(), 0
+            finally:
+                done.set()
+                if pipeline is not None:
+                    pipeline.close()
+                asr.close()
+                _terminate_child(child)
+                if child_log is not None:
+                    child_log.close()
+                log('STOPPED: microphone closed')
+        finally:
+            _release_instance_lock(msvcrt, instance_lock)
     finally:
-        done.set()
-        if child is not None and child.poll() is None:
-            child.terminate()
-            child.wait(timeout=10)
-        child_log.close()
-        log('STOPPED: microphone closed')
+        asr.close()
 
 
 if __name__ == '__main__':
-    # Elevated launches have no inherited redirected console. Keep diagnostics
-    # in the same file regardless of how this launcher was started.
-    diagnostic_log = (RUNTIME / 'continuous.listener.log').open('a', encoding='utf-8', buffering=1)
-    sys.stdout = diagnostic_log
-    sys.stderr = diagnostic_log
-    log('Listener starting')
-    try:
+    # Elevated launches have no inherited redirected console. Keep listener
+    # diagnostics in one file; help and the offline benchmark stay on stdout.
+    console_mode = any(
+        arg in ('--benchmark', '--help', '-h') for arg in sys.argv[1:]
+    )
+    if console_mode:
         main()
-    except KeyboardInterrupt:
-        pass
-    except Exception as error:
-        log(f'Listener failed: {type(error).__name__}: {error}')
-        raise SystemExit(1)
+    else:
+        with (RUNTIME / 'continuous.listener.log').open(
+            'a', encoding='utf-8', buffering=1
+        ) as diagnostic_log:
+            sys.stdout = diagnostic_log
+            sys.stderr = diagnostic_log
+            log('Listener starting')
+            try:
+                main()
+            except KeyboardInterrupt:
+                pass
+            except Exception as error:
+                log(f'Listener failed: {type(error).__name__}: {error}')
+                raise SystemExit(1)

@@ -2,7 +2,7 @@
 
 [返回中文 README](README.zh-CN.md) · [English README](README.md)
 
-持续监听模式让 Auralis 在 Windows 上免按键工作：麦克风在本地持续采集，检测到讲话并停顿约 0.9 秒后，将语音片段发送给 DeepSeek ASR；识别文字通过标准输入交给 `auralis.exe run --start --execute`，进入实操模式并驱动鼠标与键盘。
+持续监听模式让 Auralis 在 Windows 上免按键工作：麦克风在本地持续采集，检测到讲话并停顿约 0.6 秒后，将语音片段发送给 DeepSeek ASR；识别文字通过标准输入交给 `auralis.exe run --start --execute`，进入实操模式并驱动鼠标与键盘。
 
 这一流程只使用 DeepSeek，不需要 OpenAI key。联网会产生 DeepSeek 转写与模型调用费用。
 
@@ -48,34 +48,70 @@
 
 ```text
 LISTENING: <麦克风名称>, <采样率> Hz; execute mode
-Speak normally; pause 0.9 seconds to submit. Say 停止监听 to exit.
+Speak normally; pause about 0.6 seconds to submit. Say 停止监听 to exit.
 ```
 
 程序以管理员身份运行时，才能操作同样以管理员身份运行的窗口。普通麦克风采集与模型调用同样需要可用的网络和有效的 DeepSeek Key。
+
+### 可调参数
+
+`start-auralis.cmd` 使用下列默认值。需要微调时，可在具有管理员权限的 PowerShell 中直接运行监听器：
+
+| 参数 | 默认值 | 作用 |
+|---|---:|---|
+| `--endpoint-ms` | `600` | 讲话结束后需要等待的静音时长，用于自动分句 |
+| `--threshold` | `400` | PCM RMS 的基础/最低语音阈值；环境自适应只会在此基础上提高 |
+| `--pre-roll-ms` | `300` | 起点前保留的音频，避免吞掉第一个音节 |
+| `--steady-noise-ms` | `1800` | 连续稳定噪声持续多久后将其吸收并提高阈值 |
+| `--workers` | `2` | 可并发执行的 ASR 请求数 |
+| `--queue-size` | `3` | 排队、转写和等待按序交付的片段总数上限 |
+| `--probe` | 关闭 | 只验证一次 DeepSeek ASR；结果写入监听日志 |
+| `--benchmark` | 关闭 | 运行不联网、不需要 Key 的 30 秒合成分句基准 |
+
+```powershell
+.\.venv-listen\Scripts\python.exe -u tools\continuous_listen.py `
+  --endpoint-ms 600 --threshold 400 --workers 2 --queue-size 3
+```
+
+离线验证分句与稳态噪声吸收：
+
+```powershell
+.\.venv-listen\Scripts\python.exe tools\continuous_listen.py --benchmark
+```
 
 ## 处理流程
 
 | 阶段 | 行为 |
 |---|---|
-| **本地采集** | 以 30 ms 为块持续读取麦克风 PCM，不写入音频文件 |
-| **语音检测** | 默认按 RMS 阈值 400 判断说话，并保留最多 300 ms 前置音频 |
-| **自动分句** | 静音达到约 900 ms，或单段达到 20 秒时结束当前片段；有效语音至少 8 个块 |
-| **排队转写** | 最多排队 3 段；队列满时记录日志并跳过新片段，避免延迟无限累积 |
-| **DeepSeek ASR** | 将单声道 PCM WAV 发送到 DeepSeek ASR，空结果会忽略并继续监听 |
+| **本地采集** | 以 30 ms 为块持续读取麦克风 PCM，只在内存中排队，不写入音频文件 |
+| **噪声自适应** | 从安静块缓慢估计房间噪声底，阈值默认不低于 400；噪声升高时相应提高，安静后逐步回落 |
+| **语音检测与前置缓冲** | 保留最近约 300 ms 音频；有效语音至少达到 240 ms 才可能提交 |
+| **稳态噪声吸收** | 持续约 1.8 秒的平稳小幅波动噪声会被识别为风扇一类稳态噪声，整段丢弃并提高阈值，不会不断生成空转写或误触发指令；之后出现的明显人声仍可识别 |
+| **自动分句** | 尾静音达到默认约 600 ms，或单段达到 20 秒上限时结束当前片段 |
+| **并发排队与保序** | 最多 2 个 ASR 请求并行，未完成总数受 `--queue-size` 限制；结果严格按音频顺序交付，较新的请求即使先返回也必须等待较早片段 |
+| **连接复用** | 每个 ASR worker 复用可保持的 HTTPS 连接；服务端关闭连接或发生断线时，丢弃旧连接、重新连接并最多重试一次，避免无限重试风暴 |
+| **DeepSeek ASR** | 将单声道 PCM WAV 以 multipart 发送到 DeepSeek ASR；空结果会忽略并继续监听 |
 | **送入 Auralis** | 非空识别文字以 UTF-8 写入子进程标准输入；Auralis 以 `--start --execute` 持续运行 |
+| **停止保护** | 收到停止信号后取消未交付结果；停止后才返回的转写会被丢弃，不会再写入 Auralis 标准输入 |
 | **异常退出** | 子进程 `auralis.exe` 退出时，监听器记录错误并关闭麦克风，避免无声重试 |
 
 此模式没有唤醒词。当前环境里任何被音量检测捕获并成功转写的讲话，都可能被当作桌面指令；它更适合安静、可控的环境。
+
+### 分段与转写延迟说明
+
+默认约 600 ms 的尾静音端点是可调的最低延迟；实际等待还取决于 30 ms 音频块的到达节奏，因此正常验收落在约 600–660 ms。缩短端点会更灵敏，也更容易把停顿或环境声切进片段；如无明确需要，建议保留默认值。
+
+两个 ASR worker 只并发处理已经分句的不同片段，让后一段的联网转写不必等前一段结束；它们不会让同一段语音提前发送。DeepSeek 当前的 ASR 接口是整段请求、整段响应的非流式接口，因此没有默认开启“提前转写”或预测性并发提交。提前转写需要额外发送尚未说完的音频，可能产生重复请求和额外费用，只适合在明确评估模型支持与成本后单独启用。
 
 ## 停止
 
 任选一种安全方式：
 
-1. 双击仓库根目录的 **`stop-auralis.cmd`**。脚本会在运行目录创建 `continuous.stop` 信号，监听器关闭麦克风并终止 Auralis。
-2. 说“停止监听”“关闭监听”或“退出监听”。此方式依赖 DeepSeek 转写成功。
+1. 双击仓库根目录的 **`stop-auralis.cmd`**。脚本会在运行目录创建 `continuous.stop` 信号，监听器关闭麦克风、取消未交付任务并终止 Auralis。
+2. 说“停止监听”“关闭监听”或“退出监听”。此方式依赖 DeepSeek 转写成功；确认停止词后不会再把该文本作为应用指令写入 Auralis。
 3. 若监听控制台仍可见，按 `Ctrl+C`。
 
-`Esc` 等会话快捷键只控制 Auralis 当前任务，不会关闭持续监听的麦克风；请使用上述停止方式。
+`Esc` 等会话快捷键只控制 Auralis 当前任务，不会关闭持续监听的麦克风；请使用上述停止方式。停止过程中已经在网络层等待的线程设为后台线程，关闭流程不会等待完整的 40 秒 ASR 超时；任何迟到的成功或失败结果都不会继续交付。
 
 ## 前台切换与重试保护
 
@@ -96,13 +132,23 @@ Speak normally; pause 0.9 seconds to submit. Say 停止监听 to exit.
 
 | 文件 | 内容 |
 |---|---|
-| `continuous.listener.log` | 启动状态、语音片段长度、转写状态、麦克风健康与停止信息 |
+| `continuous.listener.log` | 启动状态、分段耗时、噪声阈值、队列深度、ASR 耗时、交付延迟和停止信息 |
 | `continuous.agent.log` | Auralis 子进程输出；沿用项目日志行为，可能包含识别文本 |
 | `continuous.lock` | 单实例锁，防止同时启动两个监听器 |
 | `continuous.stop` | 停止信号，启动新会话时会移除 |
 | `logs\run-*.jsonl` | Auralis 的本地运行日志，用于排查请求与动作过程 |
 
-监听日志只记录识别文字长度，但智能体日志和运行日志在开启文本记录时可能包含语音内容。共享日志前请检查并脱敏。音频仅在内存中排队，不写入磁盘；每次转写仍会发送给 DeepSeek。
+监听日志只记录音频时长、有效语音时长、文本长度、队列深度、原因、序号及各项毫秒耗时，不记录原始 PCM、转写正文或 DeepSeek API Key。典型字段包括：
+
+- `speech_end_to_segment_ms`：最后有效语音到自动分句的等待，默认约 600 ms。
+- `capture_to_segment_ms`：从前置缓冲起点到分句完成的时长。
+- `queue_wait_ms`：片段进入队列后等待 worker 的时间。
+- `asr_ms`：单次 ASR 请求耗时。
+- `delivery_delay_ms`：ASR 完成后等待前序结果及交付排队的时间。
+- `total_ms`：从分句结束到尝试交付 Auralis 的总耗时。
+- `queue_depth`、`reason`、`threshold`、`noise_floor`：队列、分句原因与自适应噪声状态。
+
+智能体日志和运行日志在开启文本记录时仍可能包含识别文本或执行内容。共享日志前请检查并脱敏。音频仅在内存中排队，不写入磁盘；每次完整片段转写仍会发送给 DeepSeek。
 
 ## 常见问题
 
@@ -120,7 +166,19 @@ Speak normally; pause 0.9 seconds to submit. Say 停止监听 to exit.
 
 **没有识别出语音**
 
-在 `tools\continuous_listen.py` 中调整 `Segmenter`：默认 `threshold = 400` 为 PCM RMS，调低更敏感；每块 30 ms，默认静音 30 块（约 900 ms）后分句。环境噪音较高时则可以提高阈值。
+优先检查麦克风输入设备与健康日志中的 `peak_rms`、`threshold` 和 `noise_floor`。`--threshold` 是基础/最低阈值，默认 400；调低会提高灵敏度，环境较吵时可以调高。稳态噪声吸收会自动抬高阈值，安静后又会缓慢回落，通常不需要手动改代码或固定一个很高的阈值。
+
+**风扇声持续时为什么不说出片段**
+
+连续约 1.8 秒、幅度稳定的低波动噪声会被当作稳态环境声吸收并丢弃。日志会显示 `Steady noise absorbed` 及新的 `threshold`。此后普通语音应明显高于噪声；若仍无法识别，再结合 `peak_rms` 小幅调整 `--threshold`。
+
+**语音结束很久才提交**
+
+检查启动参数是否覆盖了 `--endpoint-ms`；默认值为 600 ms，日志中的 `speech_end_to_segment_ms` 可直接验证实际等待。还要确认 ASR 与 Auralis 的模型调用没有网络或服务端延迟；`asr_ms`、`delivery_delay_ms` 和 `total_ms` 可用于区分分句与下游耗时。
+
+**会不会自动产生多份付费转写**
+
+监听器默认只对完整分句提交一次 ASR。稳态噪声和不足 240 ms 的短声不会提交；两个 worker 只并发处理不同片段。没有默认开启预测性提前转写。DeepSeek 的 ASR 与模型调用本身仍按实际请求计费。
 
 **权限或系统窗口无法操作**
 
