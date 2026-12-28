@@ -40,6 +40,10 @@ impl Pen {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Click { x: i32, y: i32 },
+    /// Act on an element numbered in the UIA table for the current screenshot.
+    ClickElement { id: u32 },
+    FocusElement { id: u32 },
+    TypeElement { id: u32, text: String },
     DoubleClick { x: i32, y: i32 },
     RightClick { x: i32, y: i32 },
     Move { x: i32, y: i32 },
@@ -106,8 +110,10 @@ pub fn aside(name: &str) -> bool {
 /// The function that takes a list of steps. Asked for one function call for each step, the model gives one step an answer, however much it is told
 /// that it could give more; asked for a list, it writes them all down.
 pub const ACT: &str = "act";
-const STEPS: [&str; 15] =
-    ["click", "double_click", "right_click", "move", "drag", "hold", "release", "scroll", "type_text", "hotkey", "open_app", "pause", "wait", "task", "take_note"];
+const STEPS: [&str; 18] = [
+    "click", "click_element", "focus_element", "double_click", "right_click", "move", "drag", "hold", "release", "scroll",
+    "type_text", "type_element", "hotkey", "open_app", "pause", "wait", "task", "take_note",
+];
 
 /// One of the steps `act` takes.
 pub fn is_step(name: &str) -> bool {
@@ -115,8 +121,10 @@ pub fn is_step(name: &str) -> bool {
 }
 
 /// How each step is written, for a model that has written one that cannot be read.
-const WRITTEN: [&str; 15] = [
+const WRITTEN: [&str; 18] = [
     r#"{"do":"click","x":700,"y":80}"#,
+    r#"{"do":"click_element","id":3}"#,
+    r#"{"do":"focus_element","id":4}"#,
     r#"{"do":"double_click","x":60,"y":120}"#,
     r#"{"do":"right_click","x":700,"y":80}"#,
     r#"{"do":"move","x":700,"y":80}"#,
@@ -125,6 +133,7 @@ const WRITTEN: [&str; 15] = [
     r#"{"do":"release"}"#,
     r#"{"do":"scroll","x":700,"y":500,"direction":"down","notches":5}"#,
     r#"{"do":"type_text","text":"你好"}"#,
+    r#"{"do":"type_element","id":4,"text":"你好"}"#,
     r#"{"do":"hotkey","keys":"ctrl+l"}"#,
     r#"{"do":"open_app","name":"记事本"}"#,
     r#"{"do":"pause","ms":300}"#,
@@ -154,6 +163,7 @@ impl Action {
     /// Build the action once every field it needs is complete; `note` may still be on its way.
     pub fn from_fields(name: &str, f: &Map<String, Value>) -> Option<Self> {
         let n = |k: &str| f.get(k)?.as_f64().map(|v| v.round() as i32);
+        let element_id = || f.get("id")?.as_u64().and_then(|v| u32::try_from(v).ok()).filter(|v| *v > 0);
         let s = |k: &str| f.get(k)?.as_str().map(str::to_string);
         let look = |plate: &str| Some(Look::named(&s("color")?, &s(plate)?, &s("size").unwrap_or_default()));
         let stay = || s("stay").map(|n| Stay::from_name(&n));
@@ -165,6 +175,8 @@ impl Action {
         };
         Some(match name {
             "click" => Self::Click { x: n("x")?, y: n("y")? },
+            "click_element" => Self::ClickElement { id: element_id()? },
+            "focus_element" => Self::FocusElement { id: element_id()? },
             "double_click" => Self::DoubleClick { x: n("x")?, y: n("y")? },
             "right_click" => Self::RightClick { x: n("x")?, y: n("y")? },
             "move" => Self::Move { x: n("x")?, y: n("y")? },
@@ -175,6 +187,7 @@ impl Action {
                 Self::Scroll { x: n("x")?, y: n("y")?, down: s("direction")? == "down", notches: n("notches")?.clamp(1, 30) }
             }
             "type_text" => Self::Type { text: s("text")? },
+            "type_element" => Self::TypeElement { id: element_id()?, text: s("text")? },
             "hotkey" => Self::Hotkey { keys: s("keys")? },
             "open_app" => Self::OpenApp { name: s("name")? },
             "pause" => Self::Pause { ms: (n("ms")?.max(0) as u64).min(LONGEST_PAUSE) },
@@ -257,7 +270,19 @@ impl Action {
     /// Done with mouse or keyboard, or time that has to go by before the next step or the next picture.
     pub fn by_hand(&self) -> bool {
         self.point().is_some()
-            || matches!(self, Self::Type { .. } | Self::Hotkey { .. } | Self::OpenApp { .. } | Self::Pause { .. } | Self::Wait { on: WaitFor::Screen } | Self::Hold { .. } | Self::Release)
+            || matches!(
+                self,
+                Self::ClickElement { .. }
+                    | Self::FocusElement { .. }
+                    | Self::TypeElement { .. }
+                    | Self::Type { .. }
+                    | Self::Hotkey { .. }
+                    | Self::OpenApp { .. }
+                    | Self::Pause { .. }
+                    | Self::Wait { on: WaitFor::Screen }
+                    | Self::Hold { .. }
+                    | Self::Release
+            )
     }
 
     /// Where the pointer has to go first.
@@ -296,6 +321,7 @@ impl Action {
         matches!(
             self,
             Self::Type { .. }
+                | Self::TypeElement { .. }
                 | Self::AskConfirm { .. }
                 | Self::Reply { .. }
                 | Self::Draw { .. }
@@ -310,6 +336,9 @@ impl Action {
     pub fn label(&self) -> String {
         match self {
             Self::Click { x, y } => format!("点击 ({x}, {y})"),
+            Self::ClickElement { id } => format!("点击元素 #{id}"),
+            Self::FocusElement { id } => format!("聚焦元素 #{id}"),
+            Self::TypeElement { id, text } => format!("向元素 #{id} 输入“{text}”"),
             Self::DoubleClick { x, y } => format!("双击 ({x}, {y})"),
             Self::RightClick { x, y } => format!("右键点击 ({x}, {y})"),
             Self::Move { x, y } => format!("移到 ({x}, {y})"),
@@ -356,6 +385,9 @@ impl Action {
     pub fn describe(&self) -> String {
         match self {
             Self::Click { x, y } => format!("click({x}, {y})"),
+            Self::ClickElement { id } => format!("click_element({id})"),
+            Self::FocusElement { id } => format!("focus_element({id})"),
+            Self::TypeElement { id, text } => format!("type_element({id}, {text:?})"),
             Self::DoubleClick { x, y } => format!("double_click({x}, {y})"),
             Self::RightClick { x, y } => format!("right_click({x}, {y})"),
             Self::Move { x, y } => format!("move({x}, {y})"),
@@ -499,6 +531,7 @@ pub fn fields(s: &str) -> Fields {
 pub fn tools(p: &Prompts, case: Case) -> Value {
     let int = json!({"type": "integer"});
     let string = json!({"type": "string"});
+    let element = || json!({"type": "integer", "minimum": 1});
     let maybe = json!({"type": ["integer", "null"]});
     let color = json!({"type": "string", "enum": annotate::COLORS});
     let plate = json!({"type": "string", "enum": annotate::PLATES});
@@ -513,6 +546,8 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
     };
     let steps: Vec<Value> = STEPS.iter().map(|&name| {
         let fields = match name {
+            "click_element" | "focus_element" => json!({"id": element()}),
+            "type_element" => json!({"id": element(), "text": string}),
             "scroll" => json!({"x": int, "y": int, "direction": {"type": "string", "enum": ["up", "down"]}, "notches": int}),
             "drag" => json!({"x": int, "y": int, "to_x": int, "to_y": int}),
             "type_text" | "take_note" => json!({"text": string}),
@@ -641,6 +676,25 @@ mod tests {
         assert!(h.by_hand() && h.point().is_none() && h.label() == "按住 shift" && f("release", "{}") == Some(Action::Release));
         assert_eq!(f("hold", r#"{"keys":"mouse_left"}"#).unwrap().label(), "按住鼠标左键");
         assert_eq!(f("wait", r#"{"for":"step"}"#), Some(Action::Wait { on: WaitFor::Step }));
+    }
+
+    #[test]
+    fn element_actions_use_current_uia_numbering() {
+        let f = |name: &str, s: &str| Action::from_fields(name, &fields(s).closed);
+        let c = f("click_element", r#"{"id":12}"#).unwrap();
+        assert_eq!(c, Action::ClickElement { id: 12 });
+        assert!(c.by_hand() && c.point().is_none() && !c.private());
+        assert_eq!(c.describe(), "click_element(12)");
+        let focus = f("focus_element", r#"{"id":4}"#).unwrap();
+        assert_eq!(focus.describe(), "focus_element(4)");
+        let typed = f("type_element", r#"{"id":7,"text":"你好"}"#).unwrap();
+        assert_eq!(typed, Action::TypeElement { id: 7, text: "你好".into() });
+        assert!(typed.private() && typed.by_hand() && typed.point().is_none());
+        assert_eq!(typed.describe(), "type_element(7, \"你好\")");
+        assert_eq!(typed.label(), "向元素 #7 输入“你好”");
+        assert_eq!(f("click_element", r#"{"id":0}"#), None);
+        assert_eq!(f("click_element", r#"{"id":-1}"#), None);
+        assert_eq!(f("type_element", r#"{"id":3}"#), None);
     }
 
     #[test]
@@ -776,6 +830,11 @@ mod tests {
         let kinds = all[0]["parameters"]["properties"]["steps"]["items"]["anyOf"].as_array().unwrap();
         assert_eq!(kinds.iter().map(|k| k["properties"]["do"]["enum"][0].as_str().unwrap()).collect::<Vec<_>>(), STEPS);
         assert_eq!(kinds[0]["required"], json!(["do", "x", "y"]), "nothing that the executor would not need");
+        let kind = |name: &str| kinds.iter().find(|k| k["properties"]["do"]["enum"][0] == name).unwrap();
+        for name in ["click_element", "focus_element", "type_element"] {
+            assert_eq!(kind(name)["properties"]["id"], json!({"type": "integer", "minimum": 1}));
+        }
+        assert_eq!(kind("type_element")["required"], json!(["do", "id", "text"]));
         let both: Vec<_> = names(true).into_iter().filter(|n| STEPS.contains(&n.as_str())).collect();
         assert_eq!(both, ["wait"], "one way to say it, but waiting comes after some steps or by itself, and then also for the user");
         // the part that takes longest comes last
