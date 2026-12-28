@@ -1,8 +1,11 @@
 # Tool and field descriptions as the model sees them. Keys are fixed; a missing key uses the default.
 
 # input, as steps of act
-act = "用鼠标和键盘操作电脑：一步，或者好几步按顺序做，中间不再看屏幕。现在这张截图就能定下来的步骤都写在这一次里。steps 里每一步以 do 开头，do 只有这几种：click、double_click、right_click、move、drag、hold、release、scroll、type_text、hotkey、open_app、pause、wait、task、take_note。"
+act = "用鼠标和键盘操作电脑：一步，或者好几步按顺序做，中间不再看屏幕。现在这张截图就能定下来的步骤都写在这一次里。截图附有 UIA 元素表时，优先用元素动作操作稳定的 #N 目标。steps 里每一步以 do 开头，do 只有这几种：click、click_element、focus_element、double_click、right_click、move、drag、hold、release、scroll、type_text、type_element、hotkey、open_app、pause、wait、task、take_note。"
 click = "左键点一下截图上的 (x, y)。原点在左上角。"
+click_element = "点击当前截图 UIA 元素表里编号为 id 的元素。id 只对当前截图有效；元素表标为过期的编号不能猜坐标，必须重新截图。"
+focus_element = "把键盘焦点放到当前截图 UIA 元素表里编号为 id 的元素，不点击。id 只对当前截图有效。"
+type_element = "向当前截图 UIA 元素表里编号为 id 的普通文本输入框输入 text。密码或 secure 元素禁止使用元素输入。id 只对当前截图有效。"
 double_click = "双击，比如打开桌面图标或文件。"
 right_click = "右键点一下。"
 move = "把鼠标移到 (x, y)，不点，比如让悬停菜单出来。按住鼠标键的时候，就是拖着走。"
