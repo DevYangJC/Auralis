@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import re
 import struct
 import subprocess
 import sys
@@ -21,8 +22,20 @@ from typing import Optional
 from urllib.parse import urlsplit
 import wave
 
-ROOT = Path(__file__).resolve().parents[1]
-RUNTIME = ROOT / 'runtime' / 'auralis-0.2.0-windows-x64'
+ROOT = Path(os.environ.get('AURALIS_ROOT') or Path(__file__).resolve().parents[1])
+RUNTIME = Path(
+    os.environ.get('AURALIS_RUNTIME_DIR')
+    or (ROOT / 'runtime' / 'auralis-0.2.0-windows-x64')
+)
+ENGINE = Path(os.environ.get('AURALIS_ENGINE') or (RUNTIME / 'auralis.exe'))
+LISTENER_LOG = Path(
+    os.environ.get('AURALIS_LISTENER_LOG')
+    or (RUNTIME / 'continuous.listener.log')
+)
+STATUS_FILE = Path(
+    os.environ.get('AURALIS_STATUS_FILE')
+    or (RUNTIME / 'continuous.status.json')
+)
 STOP = RUNTIME / 'continuous.stop'
 
 ASR_URL = 'https://api.deepseek.com/v1/tools/asr'
@@ -35,6 +48,40 @@ STOP_PUNCTUATION = ' 　。，、！？!?,.;；:：'
 
 def log(message):
     print(time.strftime('%H:%M:%S'), message, flush=True)
+
+
+def now_iso():
+    offset = time.strftime('%z') or '+0000'
+    if len(offset) == 5:
+        offset = offset[:3] + ':' + offset[3:]
+    return time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime()) + (
+        f'.{int((time.time() % 1) * 1000):03d}{offset}'
+    )
+
+
+_STATUS_LOCK = threading.Lock()
+_STATUS = {}
+
+
+def write_status(**updates):
+    """Publish a small, secret-free snapshot for the desktop console."""
+    with _STATUS_LOCK:
+        _STATUS.update(updates)
+        if 'last_event' in updates:
+            _STATUS['last_event_at'] = now_iso()
+        _STATUS.setdefault('last_event_at', now_iso())
+        try:
+            RUNTIME.mkdir(parents=True, exist_ok=True)
+            temp = STATUS_FILE.with_suffix('.tmp')
+            temp.write_text(
+                json.dumps(_STATUS, ensure_ascii=False, indent=2),
+                encoding='utf-8',
+            )
+            temp.replace(STATUS_FILE)
+        except OSError:
+            # The console is an observer; failing to write its snapshot must
+            # never stop the microphone or the agent.
+            pass
 
 
 def read_env_key(path):
@@ -1072,6 +1119,72 @@ def _terminate_child(child):
         child.wait(timeout=5)
 
 
+def _desktop_engine_config(model):
+    """Make a session copy; never overwrite the user's engine settings."""
+    if not model or any(character.isspace() for character in model):
+        raise ValueError('AURALIS_ENGINE_MODEL must be one non-empty model name')
+    candidates = (
+        RUNTIME / 'settings.toml',
+        RUNTIME / 'defaults' / 'settings.toml',
+        ROOT / 'defaults' / 'settings.toml',
+    )
+    source = next((path for path in candidates if path.is_file()), None)
+    if source is None:
+        raise RuntimeError('Cannot find the engine defaults for the desktop session')
+    text = source.read_text(encoding='utf-8-sig')
+    lines = text.splitlines(keepends=True)
+    start = end = None
+    for index, line in enumerate(lines):
+        header = re.match(r'^\s*\[([^\]]+)\]\s*(?:#.*)?$', line.strip())
+        if not header:
+            continue
+        name = re.sub(r'''[\s"']''', '', header.group(1))
+        if start is not None:
+            end = index
+            break
+        if name == 'provider.deepseek':
+            start = index + 1
+    updates = {'model': model, 'live': ''}
+    if start is None:
+        prefix = text.rstrip() + '\n\n[provider.deepseek]\n'
+        result = prefix + ''.join(
+            f'{name} = {json.dumps(value, ensure_ascii=False)}\n'
+            for name, value in updates.items()
+        )
+    else:
+        end = len(lines) if end is None else end
+        body = []
+        for line in lines[start:end]:
+            match = re.match(r'''^\s*["']?(model|live)["']?\s*=''', line)
+            if match:
+                name = match.group(1)
+                body.append(f'{name} = {json.dumps(updates.pop(name), ensure_ascii=False)}\n')
+            else:
+                body.append(line if line.endswith('\n') else line + '\n')
+        body.extend(
+            f'{name} = {json.dumps(value, ensure_ascii=False)}\n'
+            for name, value in updates.items()
+        )
+        result = ''.join(lines[:start] + body + lines[end:])
+    # The engine validates the resulting TOML before executing anything.
+    config = RUNTIME / 'desktop.engine.toml'
+    temporary = config.with_suffix('.tmp')
+    temporary.write_text(result, encoding='utf-8')
+    temporary.replace(config)
+    return config
+
+
+def engine_command():
+    provider = os.environ.get('AURALIS_ENGINE_PROVIDER', 'deepseek').strip().lower()
+    if provider != 'deepseek':
+        raise ValueError('The continuous listener currently supports DeepSeek only')
+    command = [str(ENGINE), 'run', '--start', '--execute', '--provider', provider]
+    model = os.environ.get('AURALIS_ENGINE_MODEL')
+    if model is not None:
+        command.extend(['--config', str(_desktop_engine_config(model.strip()))])
+    return command
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1101,6 +1214,17 @@ def main(argv=None):
             dropped_audio_blocks = 0
             try:
                 STOP.unlink(missing_ok=True)
+                write_status(
+                    state='starting',
+                    pid=os.getpid(),
+                    started_at=now_iso(),
+                    session_id=int(os.environ.get('AURALIS_SESSION_ID', '0')),
+                    provider='deepseek',
+                    model=os.environ.get('AURALIS_ENGINE_MODEL', 'deepseek-flash'),
+                    execute=True,
+                    last_event='监听器启动中',
+                    error=None,
+                )
                 device = sd.query_devices(kind='input')
                 rate = int(device['default_samplerate'])
                 sd.check_input_settings(
@@ -1111,7 +1235,7 @@ def main(argv=None):
                     'w', encoding='utf-8'
                 )
                 child = subprocess.Popen(
-                    [str(RUNTIME / 'auralis.exe'), 'run', '--start', '--execute'],
+                    engine_command(),
                     cwd=RUNTIME,
                     stdin=subprocess.PIPE,
                     stdout=child_log,
@@ -1132,6 +1256,11 @@ def main(argv=None):
                                 f'total_ms={result.total_ms:.0f})'
                             )
                             done.set()
+                            write_status(
+                                state='error',
+                                error=f'ASR HTTP {result.status}',
+                                last_event='转写服务拒绝了请求',
+                            )
                         else:
                             log(
                                 f'Transcription failed '
@@ -1142,6 +1271,9 @@ def main(argv=None):
                                 f'{result.delivery_delay_ms:.0f}, '
                                 f'total_ms={result.total_ms:.0f}); '
                                 'listening continues'
+                            )
+                            write_status(
+                                last_event='一次转写失败，继续监听',
                             )
                         return
 
@@ -1169,6 +1301,11 @@ def main(argv=None):
                     except (BrokenPipeError, OSError):
                         log('Auralis stdin closed; stopping listener')
                         done.set()
+                        write_status(
+                            state='error',
+                            error='Auralis stdin closed',
+                            last_event='Auralis 输入连接已关闭',
+                        )
                         return
                     log(
                         f'Transcription delivered '
@@ -1178,6 +1315,14 @@ def main(argv=None):
                         f'delivery_delay_ms={result.delivery_delay_ms:.0f}, '
                         f'total_ms={result.total_ms:.0f}, '
                         f'queue_depth={max(0, pipeline.in_flight - 1)})'
+                    )
+                    write_status(
+                        sequence=result.sequence,
+                        last_transcription=compact,
+                        last_transcription_at=now_iso(),
+                        asr_ms=result.asr_ms,
+                        total_ms=result.total_ms,
+                        last_event='转写已送达 Auralis',
                     )
 
                 def transcribe_audio(pcm):
@@ -1217,6 +1362,16 @@ def main(argv=None):
                     log(
                         f'Speak normally; pause about {args.endpoint_ms / 1000:.1f} '
                         'seconds to submit. Say 停止监听 to exit.'
+                    )
+                    write_status(
+                        state='listening',
+                        device=str(device['name']),
+                        sample_rate=rate,
+                        execute=True,
+                        threshold=segmenter.threshold,
+                        noise_floor=segmenter.noise_floor,
+                        last_event='麦克风已打开，等待语音',
+                        error=None,
                     )
                     last_health = time.monotonic()
                     peak_rms = 0
@@ -1278,7 +1433,15 @@ def main(argv=None):
                                 f'noise_floor={segmenter.noise_floor:.0f}, '
                                 f'dropped_audio_blocks={dropped_audio_blocks}'
                             )
+                            write_status(
+                                peak_rms=peak_rms,
+                                threshold=segmenter.threshold,
+                                noise_floor=segmenter.noise_floor,
+                                dropped_audio_blocks=dropped_audio_blocks,
+                                last_event='麦克风工作正常',
+                            )
                             last_health, peak_rms = time.monotonic(), 0
+                write_status(state='stopping', last_event='监听器正在停止')
             finally:
                 done.set()
                 if pipeline is not None:
@@ -1288,6 +1451,7 @@ def main(argv=None):
                 if child_log is not None:
                     child_log.close()
                 log('STOPPED: microphone closed')
+                write_status(state='stopped', last_event='监听器已停止')
         finally:
             _release_instance_lock(msvcrt, instance_lock)
     finally:
@@ -1303,7 +1467,8 @@ if __name__ == '__main__':
     if console_mode:
         main()
     else:
-        with (RUNTIME / 'continuous.listener.log').open(
+        RUNTIME.mkdir(parents=True, exist_ok=True)
+        with LISTENER_LOG.open(
             'a', encoding='utf-8', buffering=1
         ) as diagnostic_log:
             sys.stdout = diagnostic_log
@@ -1315,4 +1480,9 @@ if __name__ == '__main__':
                 pass
             except Exception as error:
                 log(f'Listener failed: {type(error).__name__}: {error}')
+                write_status(
+                    state='error',
+                    error=f'{type(error).__name__}: {error}',
+                    last_event='监听器启动失败',
+                )
                 raise SystemExit(1)

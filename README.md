@@ -22,6 +22,7 @@
 - **Skip the model for exact commands.** Common tab, history, edit, zoom, and allowlisted app commands run directly through the same checked executor.
 - **Stay in command.** Auralis has its own pointer and borrows the system pointer only for the instant of a click. Your click, wheel movement, or key press pauses automation.
 - **Rehearse first.** Without `--execute`, every action is printed and demonstrated without touching the desktop.
+- **One desktop console.** The Auralis desktop app starts, watches, stops, and cleans up the always-on voice stack; closing to the tray keeps listening while explicit exit ends the whole process tree.
 
 > [!WARNING]
 > With `--execute`, a language model can operate your PC and may misread the screen. Screenshots go to your chosen provider; with Live, audio and video are streamed while the session is open. Read [Safety](#safety) and [Privacy](#privacy) before enabling execution.
@@ -55,6 +56,10 @@ The custom pointer now uses the same midnight navy and emits an aurora-cyan clic
 The always-on workflow launches Auralis with administrator rights, segments speech locally, transcribes through DeepSeek, and feeds each utterance into the agent. See the [always-on voice guide](CONTINUOUS-LISTEN.zh-CN.md) for setup, logs, stopping, and privacy details.
 
 ## Quick start
+
+### Desktop console
+
+Use `desktop\README.zh-CN.md` when you want one Windows application instead of separate listener and engine processes. It manages voice settings, status, logs, tray behavior, login startup, and safe process cleanup.
 
 ### Always-on DeepSeek voice
 

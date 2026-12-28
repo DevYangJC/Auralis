@@ -4,6 +4,7 @@ import http.client
 import io
 import json
 import math
+import os
 import struct
 import sys
 import tempfile
@@ -15,6 +16,7 @@ import wave
 from pathlib import Path
 from unittest import mock
 
+import continuous_listen
 from continuous_listen import (
     ASR_BOUNDARY,
     ASRClient,
@@ -55,6 +57,33 @@ def wait_until(predicate, timeout=2.0):
             return True
         time.sleep(0.005)
     return predicate()
+
+
+class DesktopStatusTests(unittest.TestCase):
+    def test_status_snapshot_is_json_and_contains_no_secret(self):
+        with tempfile.TemporaryDirectory() as folder:
+            status = Path(folder) / 'continuous.status.json'
+            with (
+                mock.patch.object(continuous_listen, 'STATUS_FILE', status),
+                mock.patch.object(continuous_listen, 'RUNTIME', Path(folder)),
+                mock.patch.dict(continuous_listen._STATUS, {}, clear=True),
+            ):
+                continuous_listen.write_status(
+                    state='listening',
+                    sequence=3,
+                    last_event='转写已送达 Auralis',
+                )
+            raw = status.read_text(encoding='utf-8')
+            payload = json.loads(raw)
+            self.assertEqual(payload['state'], 'listening')
+            self.assertEqual(payload['sequence'], 3)
+            self.assertEqual(payload['last_event'], '转写已送达 Auralis')
+            self.assertIn('last_event_at', payload)
+            self.assertNotIn('DEEPSEEK_API_KEY', raw)
+
+    def test_status_timestamp_is_rfc3339_with_colon_offset(self):
+        value = continuous_listen.now_iso()
+        self.assertRegex(value, r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2}$')
 
 
 class SegmentationTests(unittest.TestCase):
@@ -997,6 +1026,84 @@ class TranscriptionPipelineTests(unittest.TestCase):
         self.assertIsInstance(result.error, ASRError)
 
 
+class DesktopEngineConfigTests(unittest.TestCase):
+    def test_standalone_listener_explicitly_selects_deepseek(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            command = continuous_listen.engine_command()
+        self.assertEqual(command[-2:], ['--provider', 'deepseek'])
+        self.assertNotIn('--config', command)
+
+    def test_desktop_model_uses_a_copy_and_disables_second_audio_listener(self):
+        source = (
+            '# User configuration must remain intact.\n'
+            '[model]\nprovider = "openai"\ninstant = false\n'
+            '[provider."deepseek"]\nmodel = "old-model" # custom model\n'
+            'live = "openai-live"\nsmall_height = 900\n'
+            '[screen]\njpeg_quality = 87\n'
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = Path(folder)
+            original = runtime / 'settings.toml'
+            original.write_text(source, encoding='utf-8')
+            with (
+                mock.patch.object(continuous_listen, 'RUNTIME', runtime),
+                mock.patch.object(continuous_listen, 'ROOT', runtime),
+                mock.patch.dict(os.environ, {
+                    'AURALIS_ENGINE_PROVIDER': 'deepseek',
+                    'AURALIS_ENGINE_MODEL': 'desktop-model',
+                }, clear=True),
+            ):
+                command = continuous_listen.engine_command()
+            config = runtime / 'desktop.engine.toml'
+            configured = config.read_text(encoding='utf-8')
+            self.assertEqual(original.read_text(encoding='utf-8'), source)
+            self.assertEqual(command[-4:], ['--provider', 'deepseek', '--config', str(config)])
+            self.assertIn('model = "desktop-model"\n', configured)
+            self.assertNotIn('model = "old-model"', configured)
+            self.assertIn('live = ""\n', configured)
+            self.assertNotIn('live = "openai-live"', configured)
+            self.assertIn('small_height = 900\n', configured)
+            self.assertIn('instant = false\n', configured)
+            self.assertIn('[screen]\njpeg_quality = 87\n', configured)
+
+    def test_clean_install_uses_packaged_defaults_without_creating_user_settings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = Path(folder)
+            defaults = runtime / 'defaults'
+            defaults.mkdir()
+            (defaults / 'settings.toml').write_text(
+                '[model]\nprovider = "openai"\n[screen]\njpeg_quality = 85\n',
+                encoding='utf-8',
+            )
+            with (
+                mock.patch.object(continuous_listen, 'RUNTIME', runtime),
+                mock.patch.object(continuous_listen, 'ROOT', runtime),
+                mock.patch.dict(os.environ, {'AURALIS_ENGINE_MODEL': 'deepseek-flash'}, clear=True),
+            ):
+                command = continuous_listen.engine_command()
+            self.assertFalse((runtime / 'settings.toml').exists())
+            config = (runtime / 'desktop.engine.toml').read_text(encoding='utf-8')
+            self.assertIn('[provider.deepseek]\nmodel = "deepseek-flash"\nlive = ""\n', config)
+            self.assertIn('deepseek', command)
+            self.assertIn('[screen]\njpeg_quality = 85\n', config)
+
+    def test_invalid_model_or_provider_does_not_replace_session_configuration(self):
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = Path(folder)
+            config = runtime / 'desktop.engine.toml'
+            config.write_text('keep', encoding='utf-8')
+            with (
+                mock.patch.object(continuous_listen, 'RUNTIME', runtime),
+                mock.patch.dict(os.environ, {'AURALIS_ENGINE_MODEL': 'bad model'}, clear=True),
+            ):
+                with self.assertRaises(ValueError):
+                    continuous_listen.engine_command()
+            self.assertEqual(config.read_text(encoding='utf-8'), 'keep')
+            with mock.patch.dict(os.environ, {'AURALIS_ENGINE_PROVIDER': 'openai'}, clear=True):
+                with self.assertRaises(ValueError):
+                    continuous_listen.engine_command()
+
+
 class MainFlowTests(unittest.TestCase):
     def test_listener_delivers_once_without_logging_text_or_key(self):
         secret = 'main-flow-secret-never-log-this'
@@ -1005,6 +1112,7 @@ class MainFlowTests(unittest.TestCase):
             runtime = Path(folder)
             stop_path = runtime / 'continuous.stop'
             written = []
+            engine_calls = []
 
             class FakeStdin:
                 def write(self, payload):
@@ -1016,6 +1124,7 @@ class MainFlowTests(unittest.TestCase):
 
             class FakeProcess:
                 def __init__(self, *args, **kwargs):
+                    engine_calls.append(args[0])
                     self.stdin = FakeStdin()
                     self.returncode = None
 
@@ -1077,11 +1186,15 @@ class MainFlowTests(unittest.TestCase):
             )
             fake_time = types.SimpleNamespace(
                 strftime=time.strftime,
+                localtime=time.localtime,
+                time=time.time,
                 monotonic=lambda: clock[0],
             )
             output = io.StringIO()
 
             with mock.patch('continuous_listen.RUNTIME', runtime), mock.patch(
+                'continuous_listen.STATUS_FILE', runtime / 'continuous.status.json'
+            ), mock.patch(
                 'continuous_listen.STOP', stop_path
             ), mock.patch('continuous_listen.key', return_value=secret), mock.patch(
                 'continuous_listen.ASRClient', FakeASRClient
@@ -1096,6 +1209,8 @@ class MainFlowTests(unittest.TestCase):
                 sys.modules, {'sounddevice': fake_sounddevice}
             ), mock.patch(
                 'continuous_listen.time', fake_time
+            ), mock.patch.dict(
+                os.environ, {'AURALIS_SESSION_ID': '17'}, clear=True
             ), contextlib.redirect_stdout(output):
                 main([])
 
@@ -1103,6 +1218,9 @@ class MainFlowTests(unittest.TestCase):
             self.assertEqual(fed_blocks, 50)
             self.assertEqual(created_asr[0].calls, 1)
             self.assertEqual(written, [(transcript + '\n').encode('utf-8')])
+            self.assertEqual(engine_calls[0][-2:], ['--provider', 'deepseek'])
+            status = json.loads((runtime / 'continuous.status.json').read_text(encoding='utf-8'))
+            self.assertEqual(status['session_id'], 17)
             self.assertIn('Utterance ready', logs)
             self.assertIn('speech_end_to_segment_ms=600', logs)
             self.assertIn('Transcription delivered', logs)

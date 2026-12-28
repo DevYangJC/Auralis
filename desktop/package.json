@@ -1,0 +1,29 @@
+{
+  "name": "auralis-desktop",
+  "private": true,
+  "version": "0.2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 1420 --strictPort",
+    "build": "tsc && vite build",
+    "preview": "vite preview --port 1420 --strictPort",
+    "tauri": "tauri",
+    "desktop:dev": "tauri dev",
+    "stage:runtime": "powershell -NoProfile -ExecutionPolicy Bypass -File ..\\tools\\stage_desktop_runtime.ps1",
+    "stage:python": "powershell -NoProfile -ExecutionPolicy Bypass -File ..\\tools\\stage_desktop_python.ps1",
+    "desktop:build": "pnpm stage:runtime && pnpm stage:python && tauri build"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "typescript": "^5.7.0",
+    "vite": "^7.0.0"
+  }
+}
