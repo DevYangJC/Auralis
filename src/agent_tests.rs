@@ -2491,7 +2491,7 @@ async fn a_broken_connection_costs_one_more_question_and_no_step() {
 }
 
 #[tokio::test]
-async fn a_long_conversation_is_begun_anew_without_its_pictures() {
+async fn a_long_conversation_keeps_recent_pictures_when_it_begins_anew() {
     let mut r = rig("long");
     let mut asked = r.on_a_line(rules(vec![
         ("点一下", vec![("click", json!({"x": 100, "y": 100})), ("take_note", json!({"text": "左边是设置"}))]),
@@ -2502,11 +2502,187 @@ async fn a_long_conversation_is_begun_anew_without_its_pictures() {
     // the stand-in says that every answer makes it 5828 tokens long
     r.a.cfg.provider.keep_tokens = 5000;
     r.hear("点一下两边", 0.9, 0.9);
+    let earlier: Vec<_> = [31, 67].into_iter().map(|v| (v, r.a.pages.keep(&flat(1920, 1080, v), &format!("earlier {v}"), Instant::now()).unwrap())).collect();
     r.until("both steps", |r| r.a.task.acts() == 2).await;
     let (_, second) = (asked.recv().await.unwrap(), asked.recv().await.unwrap());
     assert!(second["previous_response_id"].is_null() && outputs(&second).is_empty());
     let text = texts(&second);
     assert!(text.contains("点一下两边") && text.contains("click(180, 180) -> done") && text.contains("左边是设置"), "{text}");
+    assert_eq!(pictures(&second), 3, "the two recent task screens and the current screen");
+    for (_, id) in &earlier {
+        assert!(text.contains(&format!("Earlier screen {id}")), "earlier screen {id} is missing: {text}");
+    }
+    let events = events_in(&r.written());
+    let reset = events.iter().find(|e| e["ev"] == "anew").expect("the reset is logged");
+    assert_eq!((reset["reason"].as_str(), reset["screens"].as_u64()), (Some("budget"), Some(2)), "{reset}");
+}
+
+#[tokio::test]
+async fn a_context_reset_keeps_only_screens_captured_during_the_task() {
+    let mut r = rig("long-boundary");
+    let old: Vec<_> = [11, 29].into_iter().map(|v| (v, r.a.pages.keep(&flat(1920, 1080, v), &format!("old {v}"), Instant::now()).unwrap())).collect();
+    let mut asked = r.on_a_line(rules(vec![
+        ("start a new task", vec![("click", json!({"x": 100, "y": 100})), ("take_note", json!({"text": "task one"}))]),
+        ("take_note", vec![("click", json!({"x": 300, "y": 100}))]),
+    ]))
+    .await;
+    r.a.cfg.model.max_parallel = 1;
+    r.a.cfg.provider.keep_tokens = 5000;
+    r.hear("start a new task", 0.9, 0.9);
+    let first = asked.recv().await.unwrap();
+    assert_eq!(pictures(&first), 1, "screens from before the task are not brought back automatically");
+    let during = r.a.pages.keep(&flat(1920, 1080, 71), "during the task", Instant::now()).unwrap();
+    r.until("both steps", |r| r.a.task.acts() == 2).await;
+    let second = asked.recv().await.unwrap();
+    assert!(second["previous_response_id"].is_null());
+    assert_eq!(pictures(&second), 2, "only the recent screen from this task goes along");
+    let text = texts(&second);
+    assert!(text.contains(&format!("Earlier screen {during}")), "{text}");
+    for (_, id) in &old {
+        assert!(!text.contains(&format!("Earlier screen {id}")), "an unrelated old screen came back: {text}");
+    }
+    assert!(!text.contains("old 11") && !text.contains("old 29"), "a reset must not list pages from another task: {text}");
+}
+
+#[test]
+fn deepseek_does_not_discard_context_at_rest_before_its_hard_budget() {
+    let mut r = rig("deepseek-rest");
+    Arc::make_mut(&mut r.a.vision).provider.api = crate::config::Api::DeepSeek;
+    r.a.cfg.provider.api = crate::config::Api::DeepSeek;
+    r.a.cfg.provider.keep_tokens = 5_000;
+    let frame = r.a.picture().unwrap();
+    let known = Known { task: r.a.task.id, heard: r.a.task.heard.len(), steps: 0, frame, sharp: true, page: 0, back: false, think: false };
+    let from = From { conn: 0, response: "resp".into(), lane: "lane-1".into() };
+    let head = |tokens| Head { flight: 1, at: from.clone(), calls: vec![], tokens, compacted: true, known: known.clone() };
+    r.a.head = Some(head(7_000));
+    let quiet = Instant::now() - Duration::from_secs(10);
+    (r.a.task.last_heard, r.a.task.touched) = (quiet, quiet);
+
+    r.a.on_tick();
+    assert!(r.a.head.is_some(), "a pause below the hard budget must keep DeepSeek's task context");
+
+    r.a.head.as_mut().unwrap().tokens = 10_001;
+    r.a.on_tick();
+    assert!(r.a.head.is_none(), "the hard budget still resets an oversized conversation");
+}
+
+#[test]
+fn deepseek_resets_after_a_rejected_request_but_keeps_context_for_transient_errors() {
+    use crate::config::Api;
+    assert!(failure_resets_context(Api::DeepSeek, "HTTP 400 Bad Request: maximum context length exceeded"));
+    assert!(failure_resets_context(Api::DeepSeek, "response.failed: invalid_request_error"));
+    assert!(!failure_resets_context(Api::DeepSeek, "error sending request: connection reset by peer"));
+    assert!(!failure_resets_context(Api::DeepSeek, "HTTP 429 Too Many Requests"));
+    assert!(failure_resets_context(Api::OpenAi, "connection closed"));
+}
+
+fn scroll_answer(down: bool) -> Vec<(&'static str, Value)> {
+    vec![
+        ("scroll", json!({"x": 100, "y": 100, "direction": if down { "down" } else { "up" }, "notches": 3})),
+        ("wait", json!({"for": "screen"})),
+    ]
+}
+
+#[tokio::test]
+async fn alternating_scrolls_get_a_warning_and_progress_clears_it() {
+    let directions = [false, false, true, false, false, true];
+    let mut script: Vec<(&'static str, Vec<(&'static str, Value)>)> = vec![("find the usage scenarios", scroll_answer(directions[0]))];
+    script.extend(directions[1..].iter().map(|&down| ("The user has said nothing new", scroll_answer(down))));
+    script.push(("Stop scrolling back and forth", vec![("click", json!({"x": 200, "y": 200})), ("wait", json!({"for": "user"}))]));
+    let mut r = rig("scroll-warning");
+    let mut asked = r.on_a_line(rules(script)).await;
+    r.a.cfg.model.max_parallel = 1;
+    r.hear("find the usage scenarios", 0.9, 0.9);
+    r.until("the click after the warning", |r| r.a.task.resting && r.a.flights.is_empty()).await;
+    let all: Vec<_> = std::iter::from_fn(|| asked.try_recv().ok()).collect();
+    assert_eq!(all.len(), 8, "six scrolls, the warned click, and the final wait");
+    let warned = texts(&all[6]);
+    assert!(warned.contains("Stop scrolling back and forth"), "the model was not warned: {warned}");
+    let events = events_in(&r.written());
+    assert!(events.iter().any(|e| e["ev"] == "scroll_loop" && e["stage"] == "warn" && e["scrolls"] == 6 && e["reversals"] == 3), "{events:?}");
+    assert!(!texts(&all[7]).contains("Stop scrolling back and forth"), "a successful click resets the loop detector");
+}
+
+#[tokio::test]
+async fn a_scroll_loop_pauses_after_a_fourth_reversal() {
+    let directions = [false, false, true, false, false, true, true, false];
+    let mut script: Vec<(&'static str, Vec<(&'static str, Value)>)> = vec![("annotate this page", scroll_answer(directions[0]))];
+    script.extend(directions[1..].iter().map(|&down| ("The user has said nothing new", scroll_answer(down))));
+    let mut r = rig("scroll-pause");
+    let mut asked = r.on_a_line(rules(script)).await;
+    r.a.cfg.model.max_parallel = 1;
+    r.hear("annotate this page", 0.9, 0.9);
+    r.until("the loop to pause", |r| r.a.task.resting && r.a.flights.is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.a.on_tick();
+    let all: Vec<_> = std::iter::from_fn(|| asked.try_recv().ok()).collect();
+    assert_eq!(all.len(), 8, "there is no ninth automatic request");
+    assert!(r.a.task.resting);
+    let events = events_in(&r.written());
+    assert!(events.iter().any(|e| e["ev"] == "scroll_loop" && e["stage"] == "warn" && e["reversals"] == 3), "{events:?}");
+    assert!(events.iter().any(|e| e["ev"] == "scroll_loop" && e["stage"] == "pause" && e["scrolls"] == 8 && e["reversals"] == 4), "{events:?}");
+}
+
+#[tokio::test]
+async fn a_scroll_pause_keeps_the_answer_open_for_accounting() {
+    let mut r = rig("scroll-pause-account");
+    r.a.cfg.model.max_parallel = 1;
+    r.a.cfg.model.instant = false;
+    r.a.task.scrolls = ScrollGuard {
+        recent: VecDeque::from([true, false, true, false, true, false, true].map(|down| ScrollTurn { down, changed: true })),
+        phase: ScrollPhase::Warned,
+        stop: Some(ScrollStop::Oscillating),
+    };
+    r.hear("检查页面", 0.9, 0.9);
+    let id = r.flight();
+    r.reply(id, Action::Scroll { x: 900, y: 500, down: true, notches: 4 });
+    r.hands_done(true);
+    assert!(r.a.task.resting && r.a.task.scrolls.blocked());
+    assert!(r.a.flights.contains_key(&id), "the paused answer must be allowed to finish accounting");
+
+    r.end(id);
+    r.a.on_tick();
+    assert_eq!(r.a.task.answers, 1);
+    let events = events_in(&r.written());
+    assert!(events.iter().any(|e| e["ev"] == "answered" && e["id"] == id), "{events:?}");
+    assert!(!r.written().contains("\"anew\""), "a deliberately paused task did not forget its context");
+}
+
+#[tokio::test]
+async fn rejected_scrolls_do_not_count_toward_the_loop_limit() {
+    let mut r = rig("scroll-rejected");
+    r.a.cfg.model.quick = false;
+    r.a.cfg.model.instant = false;
+    r.hear("annotate this page", 0.9, 0.9);
+    for i in 0..8 {
+        let id = r.flight();
+        r.reply(id, Action::Scroll { x: 100, y: 100, down: i % 2 == 0, notches: 3 });
+        r.executor(if i % 2 == 0 { Kind::Stale(TARGET_CHANGED) } else { Kind::Aborted { typed: 0 } }, false);
+    }
+    assert!(!r.a.task.resting);
+    assert!(!r.written().contains("scroll_loop"), "a rejected scroll never counts as a loop step");
+}
+
+#[tokio::test]
+async fn three_scrolls_that_do_not_move_the_screen_warn_and_a_fourth_pauses() {
+    let mut r = rig("scroll-stalled");
+    r.a.cfg.model.max_parallel = 1;
+    r.a.cfg.model.instant = false;
+    r.hear("往下找更多内容", 0.9, 0.9);
+    for _ in 0..3 {
+        let id = r.flight();
+        r.reply(id, Action::Scroll { x: 900, y: 500, down: true, notches: 3 });
+        r.done(false);
+    }
+    assert!(r.a.task.scrolls.warned().is_some() && !r.a.task.scrolls.blocked());
+    assert!(r.a.notes("next step", None, false).contains("画面没有变化"));
+    let id = r.flight();
+    r.reply(id, Action::Scroll { x: 900, y: 500, down: true, notches: 3 });
+    r.done(false);
+    assert!(r.a.task.scrolls.blocked() && r.a.task.resting);
+    let events = events_in(&r.written());
+    assert!(events.iter().any(|e| e["ev"] == "scroll_loop" && e["stage"] == "warn" && e["scrolls"] == 3 && e["changed"] == false));
+    assert!(events.iter().any(|e| e["ev"] == "scroll_loop" && e["stage"] == "pause" && e["scrolls"] == 4));
 }
 
 #[tokio::test]
@@ -3105,4 +3281,179 @@ async fn a_stale_uia_action_asks_for_a_fresh_picture() {
     r.executor(Kind::Stale(crate::executor::ELEMENT_STALE), false);
     assert_eq!(r.asked(), Some("stale"));
     assert_eq!(looking(&r), 1, "one fresh look, without a retry loop");
+}
+
+/// DeepSeek is stateless: when a long task exceeds keep_tokens, the client must retain the
+/// written history and prune only old screenshots instead of starting every second turn anew.
+#[tokio::test]
+async fn deepseek_keeps_the_task_context_and_omits_only_old_screenshots() {
+    let mut r = rig("deepseek-context");
+    r.a.cfg.model.max_parallel = 1;
+    r.a.cfg.model.quick = false;
+    let script: Script = Arc::new(std::sync::Mutex::new(VecDeque::from([
+        vec![("take_note", json!({"text": "observation 0"}))],
+        vec![("take_note", json!({"text": "observation 1"}))],
+        vec![("take_note", json!({"text": "observation 2"}))],
+        vec![("take_note", json!({"text": "observation 3"}))],
+        waits(),
+    ])));
+    let (url, mut asked) = pretend_openai(script).await;
+    let old = r.a.vision.clone();
+    let line = crate::conversation::Line::telling_all(&url, Auth::Key(Key::fake("test")), r.a.log.clone(), old.http.clone());
+    let provider = crate::config::Provider { url: url.trim_end_matches('/').into(), api: crate::config::Api::DeepSeek, ..old.provider.clone() };
+    r.a.vision = Arc::new(Vision {
+        http: old.http.clone(),
+        auth: Auth::Key(Key::fake("test")),
+        provider,
+        quality: 85,
+        prompts: old.prompts.clone(),
+        case: Case { small: true, parts: true, ..old.case },
+        line: Some(line),
+        cache: old.cache.clone(),
+    });
+    r.a.cfg.provider.api = crate::config::Api::DeepSeek;
+    r.a.cfg.provider.keep_tokens = 5000;
+
+    r.hear("检查这个长页面的所有使用场景", 0.9, 0.9);
+    r.until("all four notes", |r| r.a.task.steps.iter().filter(|s| s.text.starts_with("take_note")).count() == 4).await;
+    r.until("the final wait", |r| r.a.flights.is_empty() && r.a.acting.is_none()).await;
+
+    let mut all = vec![];
+    while let Ok(q) = asked.try_recv() {
+        all.push(q);
+    }
+    assert_eq!(all.len(), 5, "one request for each note and the final wait");
+    let last = all.last().unwrap();
+    assert!(pictures(last) <= 4, "only a bounded window of recent screenshots should remain: {}", pictures(last));
+    assert!(pictures(last) >= 3, "recent visual context must be retained: {}", pictures(last));
+    let text = texts(last);
+    assert!(text.contains("检查这个长页面的所有使用场景"), "the task text was lost: {text}");
+    assert!(text.contains("omitted from the conversation"), "old screenshots need an explicit placeholder: {text}");
+    let events = events_in(&r.written());
+    assert!(!events.iter().any(|e| e["ev"] == "anew"), "DeepSeek context was reset despite compaction");
+    assert!(events.iter().any(|e| e["ev"] == "context_compacted"), "compaction should be observable in the log");
+}
+
+#[tokio::test]
+async fn scrolling_in_one_direction_is_not_treated_as_a_loop() {
+    let mut r = rig("scroll-forward");
+    r.a.cfg.model.max_parallel = 1;
+    r.a.cfg.model.instant = false;
+    r.hear("向下把长页面看一遍", 0.9, 0.9);
+    for _ in 0..8 {
+        let id = r.flight();
+        r.reply(id, Action::Scroll { x: 900, y: 500, down: true, notches: 5 });
+        r.done(true);
+    }
+    assert_eq!(r.presses().len(), 8, "every forward scroll is legitimate");
+    assert!(!r.a.task.scrolls.blocked());
+    let events = events_in(&r.written());
+    assert!(!events.iter().any(|e| e["ev"] == "scroll_loop"), "monotonic scrolling must not warn");
+}
+
+#[tokio::test]
+async fn a_scroll_after_the_loop_pause_is_refused_until_another_action_succeeds() {
+    let mut r = rig("scroll-oscillate");
+    r.a.cfg.model.max_parallel = 1;
+    r.a.cfg.model.quick = false;
+    r.a.cfg.model.instant = false;
+    r.hear("检查页面并标注使用场景", 0.9, 0.9);
+    let directions = [false, false, true, false, false, true, true, false];
+    for down in directions {
+        let id = r.flight();
+        r.reply(id, Action::Scroll { x: 900, y: 500, down, notches: 6 });
+        r.done(true);
+    }
+    assert_eq!(r.presses().len(), 8);
+    assert!(r.a.task.scrolls.blocked() && r.a.task.resting, "the fourth reversal pauses the task");
+    assert!(r.asked().is_none(), "a paused task does not ask itself again");
+    let events = events_in(&r.written());
+    assert!(events.iter().any(|e| e["ev"] == "scroll_loop" && e["stage"] == "pause"), "the pause must be logged");
+
+    r.hear("改用别的方法找使用场景", 0.9, 0.9);
+    r.until("a fresh question after the pause", |r| r.asked().is_some()).await;
+    let id = r.flight();
+    r.answers(id, vec![Action::Scroll { x: 900, y: 500, down: true, notches: 6 }]);
+    assert!(r.presses().is_empty(), "another scroll must not reach the executor after the pause");
+    assert!(r.a.task.steps.last().is_some_and(|s| s.result.contains("scroll-loop guard")), "{}", r.log());
+    let events = events_in(&r.written());
+    assert!(events.iter().any(|e| e["ev"] == "scroll_loop" && e["stage"] == "refuse"), "the refused scroll must be logged");
+
+    r.hear("改成点击页面上的搜索框", 0.9, 0.9);
+    r.until("a fresh question after the refusal", |r| r.asked().is_some()).await;
+    let id = r.flight();
+    r.reply(id, click(100, 100));
+    assert_eq!(r.presses(), ["click(100, 100)"]);
+    r.done(true);
+    assert!(r.a.task.scrolls.warned().is_none(), "a real non-scroll action clears the guard");
+}
+
+#[tokio::test]
+async fn a_burst_of_scrolls_in_one_answer_is_cut_off_before_the_whole_list_runs() {
+    let mut r = rig("scroll-burst");
+    r.a.cfg.model.max_parallel = 1;
+    r.a.cfg.model.instant = false;
+    r.hear("检查整个列表", 0.9, 0.9);
+    let id = r.flight();
+    let actions = (0..12).map(|i| Action::Scroll { x: 900, y: 500, down: i % 2 == 0, notches: 4 }).collect();
+    r.answers(id, actions);
+    let mut ran = 0;
+    for _ in 0..12 {
+        if r.jobs.try_recv().is_err() {
+            break;
+        }
+        ran += 1;
+        r.hands_done(true);
+    }
+    assert_eq!(ran, 6, "the guard must drain the rest of the queued loop");
+    assert!(r.a.task.scrolls.warned().is_some());
+    assert!(r.jobs.try_recv().is_err(), "no queued scroll may reach the executor after the warning");
+    assert!(r.a.task.steps.iter().filter(|s| s.result.contains("scroll-loop guard")).count() >= 1, "{}", r.log());
+    assert!(events_in(&r.written()).iter().any(|e| e["ev"] == "scroll_loop" && e["stage"] == "warn"));
+}
+
+#[tokio::test]
+async fn a_scroll_guard_releases_held_input_before_it_stops_the_answer() {
+    let mut r = rig("scroll-held-input");
+    r.a.cfg.model.max_parallel = 1;
+    r.a.cfg.model.instant = false;
+    r.hear("按住 ctrl 检查列表", 0.9, 0.9);
+    let id = r.flight();
+    let mut actions = vec![Action::Hold { keys: "ctrl".into() }];
+    actions.extend((0..8).map(|i| Action::Scroll { x: 900, y: 500, down: i % 2 == 0, notches: 4 }));
+    actions.push(Action::Release);
+    r.answers(id, actions);
+
+    let mut ran = vec![];
+    for _ in 0..20 {
+        let Ok(Job::Do { action, .. }) = r.jobs.try_recv() else { break };
+        ran.push(action.name());
+        r.hands_done(true);
+    }
+    assert_eq!(ran, ["hold", "scroll", "scroll", "scroll", "scroll", "scroll", "scroll", "release"]);
+    assert!(r.a.task.holding().is_empty(), "the loop guard must not leave a key held");
+    assert!(r.a.task.steps.iter().any(|s| s.text == "release" && s.result == "done"), "{}", r.log());
+    assert!(r.a.task.steps.iter().filter(|s| s.result.contains("scroll-loop guard")).count() == 2, "{}", r.log());
+}
+
+#[tokio::test]
+async fn a_clarifying_question_or_wait_does_not_silently_reset_the_scroll_guard() {
+    let mut r = rig("scroll-clarify");
+    r.a.cfg.model.max_parallel = 1;
+    r.a.cfg.model.instant = false;
+    r.hear("检查页面", 0.9, 0.9);
+    for i in 0..6 {
+        let id = r.flight();
+        r.reply(id, Action::Scroll { x: 900, y: 500, down: i % 2 == 0, notches: 5 });
+        r.done(true);
+    }
+    r.presses();
+    assert!(r.a.task.scrolls.warned().is_some());
+    let id = r.flight();
+    r.answers(id, vec![Action::Wait { on: WaitFor::User }]);
+    assert!(r.a.task.scrolls.warned().is_some(), "waiting for the user is not progress");
+    r.hear("为什么一直上下滚动？", 0.9, 0.9);
+    assert!(r.a.task.scrolls.warned().is_some(), "a clarifying question must not erase the detected loop");
+    r.a.stop_task("用户结束");
+    assert!(r.a.task.scrolls.warned().is_none(), "a new task starts with a clean guard");
 }

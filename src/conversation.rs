@@ -26,6 +26,12 @@ const PING: Duration = Duration::from_secs(15);
 const NO_LIFE: Duration = Duration::from_secs(40);
 /// So many answers can still be gone on from, where all that was said is kept here.
 const KEPT: usize = 16;
+/// How many recent screenshots a stateless provider keeps verbatim. Older ones become short text notes: this keeps the reasoning, tool
+/// results and observations without letting every screenshot be uploaded again on every turn.
+const KEPT_SCREENS: usize = 4;
+/// The marker left where an old screenshot deliberately left the context.
+pub const OMITTED_SCREEN: &str =
+    "An earlier screenshot was omitted from the conversation to keep it within context. Use your earlier written observations, tool results, notes, and the remaining recent screenshots.";
 
 /// A part of a message with this field goes along once, and is not told again with the rest of the conversation. Nobody else knows the field.
 pub const ONCE: &str = "once";
@@ -42,6 +48,50 @@ fn as_kept(message: &mut Value) {
     if let Some(parts) = message["content"].as_array_mut() {
         parts.retain(|p| p.get(ONCE).is_none());
     }
+}
+
+fn screens_in(items: &[Arc<str>]) -> usize {
+    items
+        .iter()
+        .filter(|item| item.contains("input_image"))
+        .filter_map(|item| serde_json::from_str::<Value>(item).ok())
+        .map(|item| {
+            item["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|part| part["type"] == "input_image")
+                .count()
+        })
+        .sum()
+}
+
+/// Replace all but the newest `keep` screenshots with a short note. Parsing individual history items keeps every call, result, thought
+/// and observation byte-for-byte intact; an unreadable item is left as it was. Returns how many pictures were omitted.
+fn forget_old_screens(items: &mut [Arc<str>], keep: usize) -> usize {
+    let mut left = keep;
+    let mut omitted = 0;
+    for item in items.iter_mut().rev() {
+        if !item.contains("input_image") {
+            continue;
+        }
+        let Ok(mut value) = serde_json::from_str::<Value>(item) else { continue };
+        let Some(content) = value.get_mut("content").and_then(Value::as_array_mut) else { continue };
+        let mut changed = false;
+        for part in content.iter_mut().rev().filter(|part| part["type"] == "input_image") {
+            if left > 0 {
+                left -= 1;
+            } else {
+                *part = json!({"type": "input_text", "text": OMITTED_SCREEN});
+                omitted += 1;
+                changed = true;
+            }
+        }
+        if changed {
+            *item = Arc::from(value.to_string());
+        }
+    }
+    omitted
 }
 
 #[derive(Default)]
@@ -249,11 +299,26 @@ impl Line {
             as_(&mut i);
             Arc::<str>::from(i.to_string())
         });
-        // the pictures are put into the request as they are, not read and written again each time
+        // The pictures are put into the request as they are, not read and written again each time. Keep the newest few verbatim; older
+        // ones become short notes while every observation, tool result and thought stays in the history.
+        let sent_new = written(as_sent).collect::<Vec<_>>();
+        let kept_new = written(as_kept).collect::<Vec<_>>();
         let rest = body.to_string();
-        let whole = said.iter().cloned().chain(written(as_sent)).collect::<Vec<_>>().join(",");
+        let fresh = screens_in(&sent_new);
+        let keep = KEPT_SCREENS.max(fresh);
+        let mut wire_before = said.clone();
+        let omitted_before = forget_old_screens(&mut wire_before, keep.saturating_sub(fresh));
+        let mut wire_new = sent_new;
+        // Pictures attached to the current question are all needed now, even when the caller asked for more than the history window.
+        let omitted_new = forget_old_screens(&mut wire_new, fresh);
+        let omitted = omitted_before + omitted_new;
+        if omitted > 0 {
+            self.log.ev("context_compacted", json!({"omitted": omitted, "kept_max": keep, "new": fresh}));
+        }
+        let whole = wire_before.into_iter().chain(wire_new).collect::<Vec<Arc<str>>>().join(",");
         let whole = format!("{{\"input\":[{whole}],{}", &rest[1..]);
-        said.extend(written(as_kept));
+        said.extend(kept_new);
+        forget_old_screens(&mut said, keep);
         let (http, me) = (http.clone(), self.clone());
         tokio::spawn(async move {
             let went = async {
@@ -408,5 +473,34 @@ pub mod tests {
         assert!(c.events.recv().await.is_none() && l.number().is_none());
         assert!(connected(&l).await > n && l.ask(n, json!({}), None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_pictures_are_omitted_without_losing_the_conversation() {
+        let user = |text: &str, image: Option<&str>| {
+            let mut content = vec![json!({"type": "input_text", "text": text})];
+            if let Some(url) = image {
+                content.push(json!({"type": "input_image", "image_url": url, "detail": "original"}));
+            }
+            Arc::<str>::from(json!({"role": "user", "content": content}).to_string())
+        };
+        let mut said = vec![
+            user("the first observation must stay", Some("data:image/jpeg;base64,old-1")),
+            user("the second observation must stay", Some("data:image/jpeg;base64,old-2")),
+            user("the newest observation", Some("data:image/jpeg;base64,new-3")),
+            Arc::<str>::from(json!({"type": "function_call_output", "call_id": "c1", "output": "done"}).to_string()),
+        ];
+
+        let removed = forget_old_screens(&mut said, 2);
+
+        assert_eq!(removed, 1);
+        let joined = said.iter().map(|s| s.as_ref()).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("the first observation must stay"), "{joined}");
+        assert!(joined.contains("the second observation must stay"), "{joined}");
+        assert!(joined.contains("the newest observation"), "{joined}");
+        assert!(joined.contains(OMITTED_SCREEN), "{joined}");
+        assert_eq!(joined.matches("\"type\":\"input_image\"").count(), 2, "{joined}");
+        assert!(joined.contains("old-2") && joined.contains("new-3") && !joined.contains("old-1"), "{joined}");
+        assert!(said.iter().all(|s| serde_json::from_str::<Value>(s).is_ok()), "history must stay valid JSON for the next request");
     }
 }

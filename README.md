@@ -355,9 +355,11 @@ The element-table steps are `click_element` and `focus_element` with an element 
 |---|---|---|---|
 | **Transport** | Responses API over one WebSocket with HTTP fallback | Same | Responses-style API over HTTP |
 | **Context** | `previous_response_id` within the connection; `store: false` | Same | Full conversation in every request |
-| **Long sessions** | Restart from a state summary at `keep_tokens` | Same | Same, with a smaller limit |
+| **Long sessions** | Restart from a state summary at `keep_tokens` | Same | Compact old screenshots; reset only past `2 × keep_tokens` |
 | **Small text** | Model may request a larger screenshot | Same | Model may request an enlarged crop |
 | **Request form** | Plain tools, `service_tier: fast` | Namespaced tools, `service_tier: priority`, some fields omitted | Plain tools |
+
+For DeepSeek's stateless transport, the four newest screenshots remain verbatim while older ones become short placeholders; task observations, tool calls, tool results, and reasoning stay in the conversation. A paused task keeps its written context, and an at-rest pause no longer starts a new conversation. A scroll guard warns after repeated direction reversals or unchanged screens; if scrolling continues after that warning, the task pauses and refuses more scrolls until a different real action succeeds.
 
 A custom provider selects its protocol with `api = "openai"` or `api = "deepseek"` and receives its own prompt directory.
 

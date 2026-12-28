@@ -133,7 +133,7 @@ impl Provider {
                 url: s(OPENAI_URL), key_env: s("OPENAI_API_KEY"), live: s("gpt-live-1.2"), transcribe: s(OPENAI), price: Price::default(),
             },
             Api::DeepSeek => Self {
-                name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("low"), think: s("high"), tier: String::new(), small_height: 0, halves: false, show_press: true, keep_tokens: 18_000,
+                name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("low"), think: s("high"), tier: String::new(), small_height: 0, halves: false, show_press: true, keep_tokens: 64_000,
                 url: s("https://api.deepseek.com"), key_env: s("DEEPSEEK_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), price: Price::default(),
             },
         }
@@ -453,6 +453,12 @@ mod tests {
     fn instant_commands_can_be_switched_off() {
         assert!(read("[model]\nprovider = \"deepseek\"").unwrap().model.instant);
         assert!(!read("[model]\nprovider = \"deepseek\"\ninstant = false").unwrap().model.instant);
+    }
+
+    #[test]
+    fn deepseek_keeps_enough_context_for_several_visual_rounds() {
+        let c = read("[model]\nprovider = \"deepseek\"").unwrap();
+        assert!(c.provider.keep_tokens >= 48_000, "DeepSeek stateless history was being reset after about two visual rounds: {}", c.provider.keep_tokens);
     }
 
     #[test]

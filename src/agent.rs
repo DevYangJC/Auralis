@@ -88,6 +88,8 @@ const REST_FOR: Duration = Duration::from_secs(5);
 /// Earlier screens the model wanted to see go along with this many questions; at most so many at a time.
 const BACK_FOR: u32 = 3;
 const BACK_MOST: usize = 4;
+/// When an over-budget or broken conversation must begin again, the newest screens from this task go with it.
+const RESET_SCREENS: usize = 2;
 /// What Live said to itself is worth passing on for this long.
 const SAID_FOR: Duration = Duration::from_secs(20);
 /// A finished mark is on the captured picture after this long.
@@ -113,6 +115,12 @@ const QUESTION: &str = "confirm";
 
 /// The rest of an answer is given up if nothing of it has come in for so long after its last step was done.
 const ROW_WAIT: Duration = Duration::from_millis(500);
+/// Recent scrolls kept for loop detection. A page that is read from top to bottom may scroll many times in one direction; what gives
+/// away a loop is repeated reversal or several scrolls with no visible change.
+const SCROLL_WINDOW: usize = 8;
+const SCROLL_WARN_AFTER: usize = 6;
+const SCROLL_REVERSAL_WARN: usize = 3;
+const SCROLL_STALL_WARN: usize = 3;
 const HOTKEY: &str = "快捷键";
 const STARTED: &str = "started";
 /// After "done", if so.
@@ -160,8 +168,171 @@ struct Step {
     call: String,
     /// Where it pressed.
     point: Option<(i32, i32)>,
+    /// For a scroll: whether it went down. Direction is kept structurally because the task log is only for the model.
+    scroll: Option<bool>,
+    /// A real non-scroll input action. It breaks a scroll-only run and resets the loop guard once it completes.
+    breaks_loop: bool,
     /// Nothing on the screen was seen to change after it.
     unmoved: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollStop {
+    Oscillating,
+    Stalled,
+}
+
+impl ScrollStop {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Oscillating => "direction kept reversing",
+            Self::Stalled => "screen did not change",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScrollTurn {
+    down: bool,
+    changed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ScrollPhase {
+    #[default]
+    Clear,
+    Warned,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollNotice {
+    Warned(ScrollStop),
+    Paused(ScrollStop),
+}
+
+/// Watches only a run of completed scrolls. One-direction reading stays valid; repeated reversals or a screen that does not move
+/// produce a model-visible warning first, then pause the task if scrolling continues.
+#[derive(Clone, Debug, Default)]
+struct ScrollGuard {
+    recent: VecDeque<ScrollTurn>,
+    phase: ScrollPhase,
+    stop: Option<ScrollStop>,
+}
+
+impl ScrollGuard {
+    fn observe(&mut self, down: bool, changed: bool) -> Option<ScrollNotice> {
+        if self.phase == ScrollPhase::Paused {
+            return None;
+        }
+        self.recent.push_back(ScrollTurn { down, changed });
+        while self.recent.len() > SCROLL_WINDOW {
+            self.recent.pop_front();
+        }
+        let reversals = self.reversals();
+        let still = |n: usize| self.recent.len() >= n && self.recent.iter().rev().take(n).all(|turn| !turn.changed);
+        match self.phase {
+            ScrollPhase::Clear if self.recent.len() >= SCROLL_WARN_AFTER && reversals >= SCROLL_REVERSAL_WARN => {
+                self.phase = ScrollPhase::Warned;
+                self.stop = Some(ScrollStop::Oscillating);
+                Some(ScrollNotice::Warned(ScrollStop::Oscillating))
+            }
+            ScrollPhase::Clear if still(SCROLL_STALL_WARN) => {
+                self.phase = ScrollPhase::Warned;
+                self.stop = Some(ScrollStop::Stalled);
+                Some(ScrollNotice::Warned(ScrollStop::Stalled))
+            }
+            ScrollPhase::Warned if reversals >= SCROLL_REVERSAL_WARN + 1 => {
+                self.phase = ScrollPhase::Paused;
+                self.stop = Some(ScrollStop::Oscillating);
+                Some(ScrollNotice::Paused(ScrollStop::Oscillating))
+            }
+            ScrollPhase::Warned if still(SCROLL_STALL_WARN + 1) => {
+                self.phase = ScrollPhase::Paused;
+                self.stop = Some(ScrollStop::Stalled);
+                Some(ScrollNotice::Paused(ScrollStop::Stalled))
+            }
+            // The warning was ignored for a full window of scrolls, even if the model kept one direction after the reversals.
+            ScrollPhase::Warned if self.recent.len() >= SCROLL_WINDOW => {
+                self.phase = ScrollPhase::Paused;
+                self.stop = self.stop.or(Some(ScrollStop::Oscillating));
+                Some(ScrollNotice::Paused(self.stop.expect("set above")))
+            }
+            _ => None,
+        }
+    }
+
+    fn reversals(&self) -> usize {
+        self.recent.iter().zip(self.recent.iter().skip(1)).filter(|(a, b)| a.down != b.down).count()
+    }
+
+    fn blocked(&self) -> bool {
+        self.phase == ScrollPhase::Paused
+    }
+
+    fn warned(&self) -> Option<ScrollStop> {
+        (self.phase != ScrollPhase::Clear).then_some(self.stop).flatten()
+    }
+
+    fn reset(&mut self) {
+        self.recent.clear();
+        self.phase = ScrollPhase::Clear;
+        self.stop = None;
+    }
+}
+
+fn scroll_direction(action: &Action) -> Option<bool> {
+    match action {
+        Action::Scroll { down, .. } => Some(*down),
+        _ => None,
+    }
+}
+
+/// DeepSeek keeps its local history after transient network failures. A rejected request or an overlong context will fail the same
+/// way on every retry, so it still starts a fresh conversation while carrying the recent task screens across.
+fn failure_resets_context(api: crate::config::Api, error: &str) -> bool {
+    if api != crate::config::Api::DeepSeek {
+        return true;
+    }
+    let error = error.to_ascii_lowercase();
+    [
+        "http 400",
+        "http 401",
+        "http 402",
+        "http 403",
+        "http 404",
+        "http 405",
+        "http 413",
+        "http 414",
+        "http 415",
+        "http 422",
+        "context length",
+        "context_length",
+        "maximum context",
+        "context window",
+        "too many tokens",
+        "input too long",
+        "invalid_request_error",
+    ]
+    .iter()
+    .any(|fatal| error.contains(fatal))
+}
+
+/// A real action that can change the screen or focus. Scrolling alone, pausing, drawing marks and taking notes do not count.
+fn breaks_scroll_loop(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Click { .. }
+            | Action::ClickElement { .. }
+            | Action::FocusElement { .. }
+            | Action::TypeElement { .. }
+            | Action::DoubleClick { .. }
+            | Action::RightClick { .. }
+            | Action::Drag { .. }
+            | Action::Type { .. }
+            | Action::Hotkey { .. }
+            | Action::OpenApp { .. }
+    )
 }
 
 /// One line of the log, and the last step it is about.
@@ -185,7 +356,21 @@ impl Step {
     }
 
     fn plain(id: usize, text: &str, label: &str, result: &str) -> Self {
-        Self { id, flight: 0, text: text.into(), label: label.into(), private: false, mark: false, made: None, result: result.into(), call: String::new(), point: None, unmoved: false }
+        Self {
+            id,
+            flight: 0,
+            text: text.into(),
+            label: label.into(),
+            private: false,
+            mark: false,
+            made: None,
+            result: result.into(),
+            call: String::new(),
+            point: None,
+            scroll: None,
+            breaks_loop: false,
+            unmoved: false,
+        }
     }
 }
 
@@ -244,6 +429,14 @@ struct Task {
     answers: u32,
     /// The user has been told what it took.
     told: bool,
+    /// Detects a model stuck scrolling back and forth or at an edge of a page.
+    scrolls: ScrollGuard,
+    /// The page counter when this task first looked at the screen. Only newer pages belong to its visual history.
+    page_from: Option<i32>,
+    /// Monotonic observation boundary for the same task. Reusing an older page id cannot move this boundary back.
+    screens_from: Option<u64>,
+    /// A conversation reset lists only screens observed since this task began; a fresh task keeps the usual broader history.
+    reset_pages: bool,
 }
 
 impl Task {
@@ -283,6 +476,10 @@ impl Task {
             begun: None,
             answers: 0,
             told: false,
+            scrolls: ScrollGuard::default(),
+            page_from: None,
+            screens_from: None,
+            reset_pages: false,
         }
     }
 
@@ -299,6 +496,7 @@ impl Task {
         self.checked = self.spoken.1;
         // talk in the background does not count, only words for us
         self.only_looked = 0;
+        // A question such as "why are you scrolling up and down?" must not erase the loop we just noticed.
     }
 
     /// An answer to these words has led to something. `thought`: it was a considered one.
@@ -445,6 +643,8 @@ struct Head {
     at: From,
     calls: Vec<(String, String)>,
     tokens: u64,
+    /// A stateless provider was already told that the conversation crossed its soft budget; old screenshots are compacted in place.
+    compacted: bool,
     known: Known,
 }
 
@@ -1463,12 +1663,36 @@ impl Agent {
             return if self.whole() { self.put_off(why) } else { say!("尚无画面") };
         };
         self.put_off = None;
+        if !looks && self.task.page_from.is_none() {
+            self.task.page_from = Some(self.pages.newest());
+            self.task.screens_from = Some(self.pages.cursor());
+        }
         let conn = self.line().and_then(|l| {
             l.open();
             l.number()
         });
-        if self.head.as_ref().is_some_and(|h| Some(h.at.conn) != conn || h.tokens > self.cfg.provider.keep_tokens) {
-            self.begin_anew("too long, or the connection is a new one");
+        let connection_changed = self.head.as_ref().is_some_and(|h| Some(h.at.conn) != conn);
+        if connection_changed {
+            self.begin_anew("the connection is a new one", Some(&frame));
+        } else if let Some(h) = self.head.as_ref() {
+            let keep = self.cfg.provider.keep_tokens;
+            if h.tokens > keep.saturating_mul(2) {
+                // Compaction keeps the recent visual context, but a conversation whose written history alone has grown far past the
+                // budget still needs a hard reset before the provider rejects it.
+                self.begin_anew("too long after compaction", Some(&frame));
+            } else if h.tokens > keep && !h.compacted {
+                if self.vision.provider.api == crate::config::Api::DeepSeek {
+                    let tokens = h.tokens;
+                    if let Some(h) = self.head.as_mut() {
+                        h.compacted = true;
+                    }
+                    // DeepSeek sends the whole history on every turn. Its history is compacted in place (old pictures become short
+                    // notes), so crossing the soft threshold must not throw away the task's visual memory.
+                    self.log.ev("context_retained", json!({"tokens": tokens, "keep_tokens": keep}));
+                } else {
+                    self.begin_anew("too long", Some(&frame));
+                }
+            }
         }
         let several = self.view.displays().len() > 1;
         if self.vision.case.screens != several {
@@ -1522,7 +1746,10 @@ impl Agent {
                 let moved = h.known.frame.display != frame.display && !layout.is_empty();
                 self.news(h) + &if moved { format!("\n{layout}") } else { String::new() } + &self.pages.list(&frame, h.known.page)
             }
-            None => self.task.prompt(&layout, &self.ink.watch.seen()) + &self.earlier() + &self.pages.list(&frame, 0),
+            None => {
+                let after = if self.task.reset_pages { self.task.page_from.unwrap_or(0) } else { 0 };
+                self.task.prompt(&layout, &self.ink.watch.seen()) + &self.earlier() + &self.pages.list(&frame, after)
+            }
         };
         text += &(self.murmur() + &self.marks_text(&frame, size));
         text += &uia_table.as_ref().map(|table| table.prompt()).unwrap_or_default();
@@ -1571,6 +1798,16 @@ impl Agent {
         }
         if self.task.only_looked >= ONLY_LOOKING {
             note("only_looking", &[("answers", self.task.only_looked as u64)]);
+        }
+        if let Some(stop) = self.task.scrolls.warned().filter(|_| !after_marks(why)) {
+            let values = [("scrolls", self.task.scrolls.recent.len() as u64), ("reversals", self.task.scrolls.reversals() as u64)];
+            note(
+                match stop {
+                    ScrollStop::Oscillating => "scroll_loop",
+                    ScrollStop::Stalled => "scroll_stalled",
+                },
+                &values,
+            );
         }
         if why == "screen" && self.task.screen_waits > WAIT_LOOKS {
             note("waiting", &[("seconds", self.task.waiting_since.elapsed().as_secs())]);
@@ -1706,6 +1943,7 @@ impl Agent {
     /// The conversation goes on from this answer.
     fn adopt(&mut self, flight: u64, known: Known, at: Option<From>, calls: Vec<(String, String)>, tokens: u64) {
         let Some(at) = at.filter(|_| self.head.as_ref().is_none_or(|h| h.flight < flight)) else { return };
+        let compacted = tokens > self.cfg.provider.keep_tokens && self.head.as_ref().is_some_and(|h| h.compacted);
         if known.back {
             (self.task.back_for, self.task.back) = (0, vec![]);
         }
@@ -1714,13 +1952,47 @@ impl Agent {
         }
         self.closer.take_if(|c| c.0 < flight);
         self.fates.retain(|f| f.0 >= flight);
-        self.head = Some(Head { flight, at, calls, tokens, known });
+        self.head = Some(Head { flight, at, calls, tokens, compacted, known });
     }
 
-    /// The next question tells in words what has been, without the old pictures.
-    fn begin_anew(&mut self, why: &str) {
+    /// The next question starts a new conversation, carrying the newest screens from this task so the page does not disappear from
+    /// the model's view at the same moment as the old reasoning.
+    fn begin_anew(&mut self, why: &str, frame: Option<&Frame>) {
+        let mut screens = 0;
+        let pages = match (frame, self.task.screens_from) {
+            (Some(frame), Some(from)) => self.pages.recent(frame, from, RESET_SCREENS),
+            (None, Some(from)) => match self.store.latest() {
+                Some(frame) => self.pages.recent(&frame, from, RESET_SCREENS),
+                None => vec![],
+            },
+            _ => vec![],
+        };
+        self.task.reset_pages = true;
+        if !pages.is_empty() {
+            let mut back = pages;
+            if !back.is_empty() {
+                for page in std::mem::take(&mut self.task.back) {
+                    if back.len() >= BACK_MOST {
+                        break;
+                    }
+                    if back.iter().all(|kept| kept.0 != page.0) {
+                        back.push(page);
+                    }
+                }
+                back.truncate(BACK_MOST);
+                screens = back.len();
+                self.task.back = back;
+                self.task.back_for = BACK_FOR;
+            }
+        }
         if let Some(h) = self.head.take() {
-            self.log.ev("anew", json!({"why": why, "tokens": h.tokens}));
+            let reason = match why {
+                "the connection is a new one" => "connection",
+                "failed" => "failure",
+                "at rest" => "rest",
+                _ => "budget",
+            };
+            self.log.ev("anew", json!({"why": why, "reason": reason, "tokens": h.tokens, "screens": screens}));
         }
     }
 
@@ -2142,6 +2414,16 @@ impl Agent {
                             self.ask("look closer");
                         }
                     }
+                    a if self.task.scrolls.blocked() && scroll_direction(&a).is_some() && mine && !f.quick => {
+                        // The task was paused after the warning was ignored. A later instruction may choose another action, but scrolling
+                        // stays refused until that different action succeeds.
+                        (f.won, f.used) = (true, true);
+                        self.task.led_to(words, thought);
+                        self.refuse_scroll(id, call, a);
+                        self.task.resting = true;
+                        self.task.touched = Instant::now();
+                        self.dirty = false;
+                    }
                     a => {
                         if self.claim(id) && self.acting.as_ref().is_some_and(|a| !a.closed) {
                             self.marking = None;
@@ -2190,8 +2472,11 @@ impl Agent {
                 say!("模型请求失败：{err}");
                 let (quick, looks, lined) = self.flights.remove(&id).map_or((false, false, false), |f| (f.quick, f.looks(), f.abort.is_none()));
                 if lined {
-                    // what is still there of the conversation is not certain, so the next question tells everything again
-                    self.begin_anew("failed");
+                    // An OpenAI WebSocket may have lost what it remembered. DeepSeek's local history survives transient HTTP failures;
+                    // only a request the service conclusively refused starts a new conversation.
+                    if failure_resets_context(self.vision.provider.api, &err) {
+                        self.begin_anew("failed", None);
+                    }
                     (self.line_failures, self.line_failed) = (self.line_failures + 1, Instant::now());
                     if self.line_failures == LINE_FAILURES {
                         say!("长连接不可用，改用单次请求");
@@ -2342,6 +2627,7 @@ impl Agent {
         if self.task.finished.is_none() {
             self.task.finished = Some(Instant::now());
             (self.name, self.task.step, self.task.told) = (None, false, false);
+            self.task.scrolls.reset();
             self.tell("做完了");
             say!("✓ 完成");
         }
@@ -2640,6 +2926,52 @@ impl Agent {
 
     // ---- acting ----
 
+    /// Refuse a scroll once the loop guard tripped. The refusal is recorded as a real step so the model and the log both know why
+    /// nothing was scrolled.
+    fn refuse_scroll(&mut self, flight: u64, call: String, action: Action) {
+        let stop = self.task.scrolls.stop.unwrap_or(ScrollStop::Stalled);
+        let scrolls = self.task.scrolls.recent.len();
+        let reversals = self.task.scrolls.reversals();
+        let result = format!(
+            "not carried out: scroll-loop guard stopped another scroll after {scrolls} recent scrolls ({}, {reversals} direction reversals). \
+             Inspect the current screenshot and what you already observed: summarize or annotate visible content, use search, keyboard navigation \
+             or a visible control, or ask the user. Do not scroll again until a different real action succeeds.",
+            stop.reason()
+        );
+        self.counter += 1;
+        let id = self.counter as usize;
+        let (shown, label) = (action.describe(), action.label());
+        self.task.steps.push(Step { flight, call, ..Step::plain(id, &shown, &label, &result) });
+        self.log.ev(
+            "scroll_loop",
+            json!({"stage": "refuse", "id": flight, "action": shown, "reason": stop.reason(), "scrolls": scrolls, "reversals": reversals}),
+        );
+        say!("↳ 已阻止继续滚动，请让模型换一种方法");
+    }
+
+    /// Drop what an answer queued behind the scroll that just tripped the guard. Every refused call gets a real result in the task history.
+    /// Any pending `Release` stays executable, and held input gets one synthetic release if the model has not queued it yet.
+    fn block_scroll_queue(&mut self, flight: u64, queue: VecDeque<Queued>) -> VecDeque<Queued> {
+        let mut releases = VecDeque::new();
+        let mut rest = VecDeque::new();
+        for q in queue {
+            if matches!(q.action, Action::Release) {
+                releases.push_back(q);
+            } else if scroll_direction(&q.action).is_some() {
+                self.refuse_scroll(flight, q.call, q.action);
+            } else {
+                rest.push_back(q);
+            }
+        }
+        if !rest.is_empty() {
+            self.leave_out(flight, rest, false);
+        }
+        if releases.is_empty() && !self.task.holding().is_empty() {
+            releases.push_back(Queued { action: Action::Release, call: String::new() });
+        }
+        releases
+    }
+
     /// One more call of the answer whose first steps are being done.
     fn in_a_row(&mut self, action: Action, call: String, size: (u32, u32), paused: bool) {
         let Some(a) = &mut self.acting else { return };
@@ -2728,7 +3060,15 @@ impl Agent {
         a.idle = None;
         let job = Job::Do { gen_: a.generation, step: id, action: action.clone(), basis: a.basis.clone(), follows: row };
         a.pressed.extend(point);
-        self.task.steps.push(Step { flight, point, call, private: action.private(), ..Step::plain(id, &action.describe(), &action.label(), STARTED) });
+        self.task.steps.push(Step {
+            flight,
+            point,
+            call,
+            private: action.private(),
+            scroll: scroll_direction(&action),
+            breaks_loop: breaks_scroll_loop(&action),
+            ..Step::plain(id, &action.describe(), &action.label(), STARTED)
+        });
         self.announce();
         let _ = self.jobs.send(job);
     }
@@ -2747,6 +3087,7 @@ impl Agent {
         let Some(mut a) = self.acting.take_if(|a| a.running == Some(o.step)) else { return };
         let times = self.pressed_here(o.step);
         let Some(st) = self.task.steps.iter_mut().find(|s| s.id == o.step) else { return };
+        let (scroll, breaks_loop) = (st.scroll, st.breaks_loop);
         // what was done, and nothing about whether it helped: that is for the model to see on the next picture
         st.result = match &o.kind {
             Kind::Done { .. } if self.practice => "practice run, not really carried out; treat it as done".into(),
@@ -2796,6 +3137,65 @@ impl Agent {
         say!("→ {}（{result}）", st.label);
         let news = format!("{}（{result}）", st.label);
         self.tell(&news);
+        let changed = match &o.kind {
+            Kind::Done { changed } => Some(*changed),
+            _ => None,
+        };
+        let notice = changed.and_then(|changed| {
+            if let Some(down) = scroll.filter(|_| !self.practice) {
+                self.task.scrolls.observe(down, changed)
+            } else {
+                if breaks_loop && !self.practice {
+                    self.task.scrolls.reset();
+                }
+                None
+            }
+        });
+        if let Some(notice) = notice {
+            let (stage, stop) = match notice {
+                ScrollNotice::Warned(stop) => ("warn", stop),
+                ScrollNotice::Paused(stop) => ("pause", stop),
+            };
+            let down = scroll.expect("a scroll notice belongs to a scroll");
+            self.log.ev(
+                "scroll_loop",
+                json!({
+                    "stage": stage,
+                    "id": a.flight,
+                    "reason": stop.reason(),
+                    "scrolls": self.task.scrolls.recent.len(),
+                    "reversals": self.task.scrolls.reversals(),
+                    "direction": if down { "down" } else { "up" },
+                    "changed": changed.unwrap_or(false),
+                }),
+            );
+            match notice {
+                ScrollNotice::Warned(_) => {
+                    say!("… 检测到反复滚动，要求模型换一种方法");
+                    a.closed = true;
+                    let queue = std::mem::take(&mut a.queue);
+                    a.queue = self.block_scroll_queue(a.flight, queue);
+                }
+                ScrollNotice::Paused(_) => {
+                    say!("↻ 检测到反复上下滚动，已暂停；请直接说明要找的内容，或换一种操作继续");
+                    let queue = std::mem::take(&mut a.queue);
+                    a.queue = self.block_scroll_queue(a.flight, queue);
+                    a.closed = true;
+                    self.task.resting = true;
+                    self.task.touched = Instant::now();
+                    self.dirty = false;
+                    self.held = None;
+                    self.put_off = None;
+                    if a.queue.is_empty() {
+                        // Keep acting occupied until the answer's End is accounted; otherwise another parallel answer could claim
+                        // the task while this one is resting.
+                        (a.running, a.idle) = (None, Some(Instant::now()));
+                        self.acting = Some(a);
+                        return;
+                    }
+                }
+            }
+        }
         // the rest is only given up if this step could not be done at all, or the user has something else in mind by now
         let going = matches!(o.kind, Kind::Done { .. }) && self.generation.load(Ordering::Relaxed) == a.generation;
         if !going && !a.queue.is_empty() {
@@ -2890,6 +3290,10 @@ impl Agent {
         if self.practice {
             self.task.silence_looks = SILENCE_LOOKS;
             self.task.resting = true;
+            return;
+        }
+        // A paused answer may still have run a pending Release; it must not ask itself again.
+        if self.task.resting {
             return;
         }
         self.ask(why);
@@ -3110,6 +3514,7 @@ impl Agent {
             self.task.steps.push(Step { flight, call, ..Step::plain(id, &text, "", &format!("failed: there is no screen {screen}")) });
             return self.ask("no such screen");
         }
+        self.task.scrolls.reset();
         self.task.resting = false;
         self.task.steps.push(Step { flight, call, ..Step::plain(id, &text, "", "done, the screenshot shows it now") });
         self.log.ev("display_wanted", json!({"screen": screen}));
@@ -3222,9 +3627,16 @@ impl Agent {
         let calm = self.acting.is_none() && self.flights.is_empty() && self.look.is_none() && self.held.is_none() && self.put_off.is_none() && !self.listening();
         let free = calm && self.confirm.is_none();
         // a good moment to let the old pictures go
-        let long = (self.cfg.provider.keep_tokens as f64 * REST_SHARE) as u64;
+        let keep = self.cfg.provider.keep_tokens;
+        let long = if self.vision.provider.api == crate::config::Api::DeepSeek {
+            // A stateless DeepSeek task keeps its local reasoning until the hard budget; crossing the soft budget only compacts old
+            // screenshots. A short pause between instructions must not undo that preservation.
+            keep.saturating_mul(2)
+        } else {
+            (keep as f64 * REST_SHARE) as u64
+        };
         if free && quiet > REST_FOR && self.task.touched.elapsed() > REST_FOR && self.head.as_ref().is_some_and(|h| h.tokens > long) {
-            self.begin_anew("at rest");
+            self.begin_anew("at rest", None);
         }
         if self.confirm.is_some() {
             // the question stays until it is answered; only talk that has nothing to do with it goes

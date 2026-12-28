@@ -1087,6 +1087,45 @@ class DesktopEngineConfigTests(unittest.TestCase):
             self.assertIn('deepseek', command)
             self.assertIn('[screen]\njpeg_quality = 85\n', config)
 
+    def test_desktop_session_migrates_only_the_old_deepseek_default(self):
+        source = (
+            '[model]\nprovider = "deepseek"\n'
+            '[provider.deepseek]\n'
+            'keep_tokens = 18_000 # old packaged default\n'
+            'model = "old-model"\n'
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = Path(folder)
+            original = runtime / 'settings.toml'
+            original.write_text(source, encoding='utf-8')
+            with (
+                mock.patch.object(continuous_listen, 'RUNTIME', runtime),
+                mock.patch.object(continuous_listen, 'ROOT', runtime),
+                mock.patch.dict(os.environ, {'AURALIS_ENGINE_MODEL': 'deepseek-flash'}, clear=True),
+            ):
+                continuous_listen.engine_command()
+            configured = (runtime / 'desktop.engine.toml').read_text(encoding='utf-8')
+            self.assertEqual(original.read_text(encoding='utf-8'), source)
+            self.assertIn('keep_tokens = 64000 # old packaged default\n', configured)
+
+    def test_desktop_session_preserves_an_explicit_keep_tokens_choice(self):
+        source = (
+            '[model]\nprovider = "deepseek"\n'
+            '[provider.deepseek]\n'
+            'keep_tokens = 24000 # chosen for a tighter budget\n'
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = Path(folder)
+            (runtime / 'settings.toml').write_text(source, encoding='utf-8')
+            with (
+                mock.patch.object(continuous_listen, 'RUNTIME', runtime),
+                mock.patch.object(continuous_listen, 'ROOT', runtime),
+                mock.patch.dict(os.environ, {'AURALIS_ENGINE_MODEL': 'deepseek-flash'}, clear=True),
+            ):
+                continuous_listen.engine_command()
+            configured = (runtime / 'desktop.engine.toml').read_text(encoding='utf-8')
+            self.assertIn('keep_tokens = 24000 # chosen for a tighter budget\n', configured)
+
     def test_invalid_model_or_provider_does_not_replace_session_configuration(self):
         with tempfile.TemporaryDirectory() as folder:
             runtime = Path(folder)

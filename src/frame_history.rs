@@ -25,6 +25,8 @@ pub struct Page {
     display: usize,
     first: Instant,
     last: Instant,
+    /// Monotonic observation number. Unlike `id`, this advances even when returning to a page that was already known.
+    seen: u64,
     thumb: Thumb,
     pub jpeg: Arc<Vec<u8>>,
 }
@@ -33,6 +35,7 @@ pub struct Page {
 struct Kept {
     pages: VecDeque<Page>,
     count: i32,
+    observations: u64,
 }
 
 #[derive(Default)]
@@ -100,11 +103,13 @@ impl Pages {
         let mut k = self.0.lock().unwrap();
         k.pages.retain(|p| now - p.last < OLDEST);
         let known = k.pages.iter().position(|p| p.display == f.display && differ(&p.thumb, &thumb) <= SAME);
+        k.observations += 1;
+        let seen = k.observations;
         let page = match known.and_then(|i| k.pages.remove(i)) {
-            Some(p) => Page { title: title.into(), last: now, thumb, jpeg, ..p },
+            Some(p) => Page { title: title.into(), last: now, seen, thumb, jpeg, ..p },
             None => {
                 k.count += 1;
-                Page { id: k.count, title: title.into(), display: f.display, first: since, last: now, thumb, jpeg }
+                Page { id: k.count, title: title.into(), display: f.display, first: since, last: now, seen, thumb, jpeg }
             }
         };
         let id = page.id;
@@ -118,6 +123,11 @@ impl Pages {
     /// The number of the newest one.
     pub fn newest(&self) -> i32 {
         self.0.lock().unwrap().count
+    }
+
+    /// A monotonic boundary for observations. Returning to an old page advances this even though its `id` does not change.
+    pub fn cursor(&self) -> u64 {
+        self.0.lock().unwrap().observations
     }
 
     /// What can be looked at again, for the model, apart from what is on the screen now. `after`: only those with a higher number.
@@ -138,6 +148,19 @@ impl Pages {
 
     pub fn get(&self, id: i32) -> Option<Arc<Vec<u8>>> {
         self.0.lock().unwrap().pages.iter().find(|p| p.id == id).map(|p| p.jpeg.clone())
+    }
+
+    /// The newest pictures worth carrying over when a conversation has to be started again. Only pages kept since `after` are
+    /// eligible, so a new task cannot bring an unrelated window back into the model's visual context.
+    pub fn recent(&self, now: &Frame, after: u64, most: usize) -> Vec<(i32, Arc<Vec<u8>>)> {
+        let t = thumb(now);
+        let k = self.0.lock().unwrap();
+        let old: Vec<_> = k
+            .pages
+            .iter()
+            .filter(|p| p.seen > after && p.last.elapsed() < OLDEST && (p.display != now.display || differ(&p.thumb, &t) > SAME))
+            .collect();
+        old[old.len().saturating_sub(most)..].iter().map(|p| (p.id, p.jpeg.clone())).collect()
     }
 }
 
@@ -185,5 +208,22 @@ mod tests {
         let (w, h) = image::load_from_memory(&pages.get(1).unwrap()).map(|i| (i.width(), i.height())).unwrap();
         assert_eq!((w, h), (1920, 1080));
         assert!(pages.get(99).is_none());
+        let recent = pages.recent(&picture("desktop"), 0, 2);
+        assert_eq!(recent.iter().map(|p| p.0).collect::<Vec<_>>(), [2, 1], "in recency order, newest last");
+        assert!(pages.recent(&picture("desktop"), pages.cursor(), 2).is_empty(), "pages from before the task do not qualify");
+        assert!(pages.recent(&picture("prices"), 0, 2).iter().all(|p| p.0 != 1), "the current screen is not repeated");
+    }
+
+    #[test]
+    fn returning_to_an_old_page_still_advances_the_task_boundary() {
+        let pages = Pages::default();
+        let prices = picture("prices");
+        let first = pages.keep(&prices, "prices", Instant::now()).unwrap();
+        let before = pages.cursor();
+        let again = pages.keep(&prices, "prices", Instant::now()).unwrap();
+        assert_eq!(first, again, "the same page keeps its stable look_back id");
+        assert!(pages.cursor() > before, "a new observation still gets a new sequence number");
+        let recent = pages.recent(&picture("desktop"), before, 2);
+        assert_eq!(recent.iter().map(|p| p.0).collect::<Vec<_>>(), [again], "returning to a page must not fall behind the task boundary");
     }
 }

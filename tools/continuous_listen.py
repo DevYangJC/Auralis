@@ -1156,9 +1156,19 @@ def _desktop_engine_config(model):
         body = []
         for line in lines[start:end]:
             match = re.match(r'''^\s*["']?(model|live)["']?\s*=''', line)
+            legacy_keep = re.match(
+                r'''^(\s*["']?keep_tokens["']?\s*=\s*)(?:18000|18_000)(?=\s|#|$)''',
+                line,
+            )
             if match:
                 name = match.group(1)
                 body.append(f'{name} = {json.dumps(updates.pop(name), ensure_ascii=False)}\n')
+            elif legacy_keep:
+                # Earlier releases shipped 18,000 as the DeepSeek default,
+                # which reset the task after only a few screenshots. Update
+                # only that exact generated default; explicit custom budgets
+                # and the user's own settings file stay untouched.
+                body.append(legacy_keep.group(1) + '64000' + line[legacy_keep.end():])
             else:
                 body.append(line if line.endswith('\n') else line + '\n')
         body.extend(

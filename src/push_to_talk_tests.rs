@@ -518,8 +518,9 @@ async fn a_part_of_the_screen_is_enlarged_when_it_asks_for_it() {
     r.type_in("点一下小格子");
     assert_eq!(r.until("the end", |r| r.a.task.finished.is_some()).await, [there(100, 100), there(200, 100)]);
     let all = all(&mut asked);
-    // the whole screen each time, and the part after each of the two times it was asked for
-    assert_eq!(all.iter().map(pictures).collect::<Vec<_>>(), [1, 3, 5, 6]);
+    // the whole screen each time, and the part after each of the two times it was asked for; the oldest parts fall out of the
+    // four-screen stateless history window
+    assert_eq!(all.iter().map(pictures).collect::<Vec<_>>(), [1, 3, 4, 4]);
     let news = |q: &Value| q["input"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str().map(String::from)).collect::<Vec<_>>();
     let t = news(&all[1]);
     let (at, whole) = (t.iter().position(|t| t.contains("you wanted to see")).unwrap(), t.iter().position(|t| t.starts_with("Screen now, 1722x966")).unwrap());
@@ -586,13 +587,15 @@ async fn an_api_that_remembers_nothing_is_told_everything() {
     assert_eq!(kinds(&b[a.len()..])[..3], ["reasoning", "function_call", "function_call_output"], "{:?}", kinds(b));
     assert_eq!((pictures(first), pictures(second)), (1, 2));
     all.iter().for_each(complete);
-    // the connection broke: it is told anew in words, with what was done
+    // A transient connection failure must not throw away what DeepSeek was already told locally.
     assert_eq!(pictures(broken), 3);
-    assert_eq!(pictures(again), 1);
-    assert!(texts(again).contains(&format!("{} -> done", there(300, 100))), "{}", texts(again));
-    assert_eq!(pictures(last), 2);
+    assert_eq!(pictures(again), 3);
+    assert!(texts(again).contains("点一下左边"), "{}", texts(again));
+    let kept_results = again["input"].as_array().unwrap().iter().filter(|i| i["type"] == "function_call_output").filter_map(|i| i["output"].as_str()).collect::<Vec<_>>();
+    assert!(kept_results.contains(&"done"), "the successful steps stay in the structured history: {kept_results:?}");
+    assert_eq!(pictures(last), 4);
     let log = r.written();
-    assert!(log.contains("\"anew\"") && r.a.ledger.model() > 0.0);
+    assert!(log.contains("\"ask_failed\"") && !log.contains("\"anew\"") && r.a.ledger.model() > 0.0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -608,7 +611,7 @@ async fn a_long_conversation_is_shortened() {
     while let Ok(q) = asked.try_recv() {
         seen.push(pictures(&q));
     }
-    assert!(seen.len() == 6 && seen.iter().all(|n| *n <= 2), "old pictures go: {seen:?}");
+    assert_eq!(seen, [1, 2, 3, 4, 4, 4], "old screenshots leave, while the recent visual window stays bounded");
     let answered: Vec<Value> = r
         .written()
         .lines()
@@ -620,6 +623,8 @@ async fn a_long_conversation_is_shortened() {
     let encoded_ms: Vec<_> = answered.iter().filter_map(|event| event["usage"]["encoded_ms"].as_u64()).collect();
     println!("six-frame encoding: {encoded_ms:?} ms; hits={hits}, misses={misses}");
     assert_eq!((answered.len(), hits, misses), (6, 5, 1), "the same immutable screen is encoded once and reused");
+    let log = r.written();
+    assert!(log.contains("\"context_compacted\"") && !log.contains("\"anew\""), "DeepSeek compacts images without resetting the task");
 }
 
 /// Whoever chooses DeepSeek needs neither a key nor an address of OpenAI.

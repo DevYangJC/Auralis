@@ -27,3 +27,9 @@ tidy = "没有人说新的话。这一次只看你留在屏幕上的字：用户
 
 # Live noticed something on the screen
 watched = "没有人说新的话。一直看着屏幕的那位觉得，屏幕上的情况可能该做下一步了。不是的话：还有事情在进行就 wait for=screen，没有就 done。"
+
+# detected scroll loop
+scroll_loop = "Stop scrolling back and forth. 你已经连续滚动了 {scrolls} 次，方向反复切换了 {reversals} 次，仍然没有形成可靠的新进展。不要再次调用 scroll：先总结已经看到的内容和待办，再改用 Ctrl+F、键盘导航、点击可见入口，或询问用户；只有先完成一个真正不同的操作后，才能重新滚动。"
+
+# repeated scrolling with no visible change
+scroll_stalled = "Stop scrolling back and forth. 你已经连续滚动了 {scrolls} 次，但画面没有变化，可能已经到边界或滚动位置不对。不要再次调用 scroll：先检查指针位置，改用 Ctrl+F、键盘导航、点击可见内容，或询问用户；只有先完成一个真正不同的操作后，才能重新滚动。"
