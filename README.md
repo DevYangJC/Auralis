@@ -1,0 +1,382 @@
+<p align="center">
+  <img src="assets/banner.svg" alt="Auralis — Voice in. Presence out." width="100%">
+</p>
+
+<p align="center">
+  <strong>Auralis · 聆曜</strong><br>
+  A Windows voice agent that sees the screen, understands intent, and acts with precision.
+</p>
+
+<p align="center">
+  <a href="README.zh-CN.md">简体中文</a> ·
+  <a href="CONTINUOUS-LISTEN.zh-CN.md">Always-on voice guide</a> ·
+  <a href="#safety">Safety</a> ·
+  <a href="#license">License</a>
+</p>
+
+**Auralis turns natural speech into careful desktop action.** You say what you want; a vision model reads the current screen, operates the mouse and keyboard, or draws directly on the desktop. It is a single Rust executable for Windows, with no browser extension and no accessibility API: the model sees a screenshot and returns coordinates.
+
+- **See and act.** OpenAI or DeepSeek models turn the current display into click, type, scroll, drag, and launch actions.
+- **Hear in your own rhythm.** Use an always-on Live session, hold-to-talk transcription, terminal input, or an always-on DeepSeek voice workflow for purely spoken control.
+- **Stay in command.** Auralis has its own pointer and borrows the system pointer only for the instant of a click. Your click, wheel movement, or key press pauses automation.
+- **Rehearse first.** Without `--execute`, every action is printed and demonstrated without touching the desktop.
+
+> [!WARNING]
+> With `--execute`, a language model can operate your PC and may misread the screen. Screenshots go to your chosen provider; with Live, audio and video are streamed while the session is open. Read [Safety](#safety) and [Privacy](#privacy) before enabling execution.
+
+The interface, default prompts, and local spoken stop/confirm phrases are in Chinese. The model follows the language you use.
+
+## Voice, in four modes
+
+| Mode | Best for | Model path |
+|---|---|---|
+| **Live session** | Natural, continuous conversation while Auralis watches the screen | OpenAI `gpt-live-1.2` plus vision |
+| **Hold to talk** | Deliberate one-shot requests; press `F8` to speak, release to send | OpenAI or DeepSeek transcription + vision |
+| **Always-on DeepSeek voice** | Hands-free Windows operation with your own microphone and DeepSeek ASR | DeepSeek ASR → `auralis.exe run --start --execute` |
+| **Terminal input** | Quiet environments, accessibility, and scripted workflows | Text input through the same agent loop |
+
+The always-on workflow launches Auralis with administrator rights, segments speech locally, transcribes through DeepSeek, and feeds each utterance into the agent. See the [always-on voice guide](CONTINUOUS-LISTEN.zh-CN.md) for setup, logs, stopping, and privacy details.
+
+## Quick start
+
+### Always-on DeepSeek voice
+
+Use Python 3.10–3.12. From the repository root:
+
+```powershell
+python -m venv .venv-listen
+.\.venv-listen\Scripts\python.exe -m pip install -r tools\requirements-listen.txt
+```
+
+Place `auralis.exe` in `runtime\auralis-0.2.0-windows-x64\`, then generate its configuration:
+
+```powershell
+.\runtime\auralis-0.2.0-windows-x64\auralis.exe check
+```
+
+Set `provider = "deepseek"` under `[model]` in `runtime\auralis-0.2.0-windows-x64\settings.toml`, then add a local `.env` beside it:
+
+```dotenv
+DEEPSEEK_API_KEY=your-key-here
+```
+
+Then double-click **`start-auralis.cmd`**. Windows asks for administrator permission through UAC; approving it lets Auralis operate elevated windows as well as normal desktop applications. Double-click **`stop-auralis.cmd`** to stop listening and close the agent.
+
+### Direct executable
+
+```powershell
+.\auralis.exe check           # create settings.toml and prompts\; inspect keys, microphones, displays
+.\auralis.exe run             # dry run
+.\auralis.exe run --execute   # operate the desktop
+```
+
+`auralis --help` lists every command. Settings, prompts, and logs live beside the executable, so place it in a dedicated folder.
+
+## Requirements
+
+### Runtime
+
+Download a release from [Releases](https://github.com/DevYangJC/Auralis/releases) and unpack it into its own folder. The executable is not code-signed, so Windows may show a warning on first launch.
+
+| | |
+|---|---|
+| **OS** | Windows 10 version 2004 (build 19041) or later, or Windows 11, x64. Developed and tested on Windows 11 (build 26200) only |
+| **Standalone executable** | No Python required. The C runtime is linked statically; no Rust or Visual C++ Redistributable is required |
+| **Always-on listener** | Python 3.10–3.12 with `tools/requirements-listen.txt`. The listener imports `audioop`, which Python 3.13 removed |
+| **Rights** | A normal user can operate normal applications. Administrator rights are needed to control elevated windows; `start-auralis.cmd` requests them automatically |
+| **Display** | A GPU driver with DXGI desktop duplication, present in standard desktop sessions |
+| **Audio** | A microphone for speech; terminal input remains available without one |
+| **Account** | OpenAI API key, an OpenAI ChatGPT plan for typing, or a DeepSeek API key |
+
+### Accounts and speech
+
+| Setup | Configuration | Speech |
+|---|---|---|
+| OpenAI API key | `OPENAI_API_KEY` | Live or hold-to-talk |
+| OpenAI ChatGPT plan | `auralis login` | Typing only; Live and transcription need `OPENAI_API_KEY` as well |
+| DeepSeek | `DEEPSEEK_API_KEY` | Hold-to-talk or always-on voice with DeepSeek ASR; no OpenAI key required |
+
+### Build toolchain
+
+The primary build uses the Rust MSVC toolchain:
+
+- Rust stable with edition 2024
+- Visual Studio 2022 Build Tools with **Desktop development with C++** (compiler, linker, Windows SDK)
+- CMake on `PATH`, used to build libopus
+- Optional: NASM on `PATH` for a faster H.264 encoder
+
+```powershell
+cargo build --release
+```
+
+The result is `target\release\auralis.exe`.
+
+The MinGW GNU toolchain is also supported:
+
+```powershell
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --target x86_64-pc-windows-gnu
+```
+
+With w64devkit's `bin` and `x86_64-w64-mingw32\bin` directories on `PATH`, the result is `target\x86_64-pc-windows-gnu\release\auralis.exe`. Copy the executable into its own folder before running it.
+
+## Daily use
+
+| Control | Action |
+|---|---|
+| `Ctrl+Alt+Shift+F9` | Start or end a session |
+| Hold `F8` | Push-to-talk when Live is disabled; release to transcribe |
+| `Esc Esc` | Stop the current task immediately |
+| `Ctrl+Alt+Shift+Enter` | Confirm an irreversible step |
+| `Ctrl+C` | Stop the program and release held keys |
+| Stop button at the top of the screen | Stop the current task; annotations remain |
+
+Useful commands:
+
+| Command | Purpose |
+|---|---|
+| `auralis check` | Generate configuration and prompts; inspect keys, microphones, and displays without network calls |
+| `auralis mic` | List microphones and measure their levels |
+| `auralis prompt` | Print the exact prompt Auralis sends |
+| `auralis restore` | Back up edited prompts and restore defaults |
+| `auralis login` | Sign in to a ChatGPT plan |
+| `auralis run --provider deepseek` | Run with the DeepSeek profile |
+| `auralis run --sim testdata\sim\sim.json` | Replay the bundled simulated desktop |
+
+## Keys and accounts
+
+A key is resolved in this order:
+
+1. The environment variable named by `key_env`.
+2. The current user's Windows environment (`HKCU\Environment`), so a newly set variable works without opening a new terminal.
+3. A `.env` file beside `settings.toml`, following [.env.example](.env.example).
+
+Keys are refused in `settings.toml`, omitted from logs, and redacted from error messages. Never commit `.env` or paste a key into a shared issue or terminal recording.
+
+### ChatGPT plan
+
+```powershell
+.\auralis.exe login
+.\auralis.exe run --auth chatgpt --execute
+```
+
+This uses [Sign in with ChatGPT](https://developers.openai.com/siwc), available to open-source and local personal projects as a preview for Plus and Pro. Requests count against your own plan; inspect [usage](https://chatgpt.com/settings/usage). Tokens are stored in `%USERPROFILE%\.auralis\chatgpt.dat` and encrypted for your Windows account with DPAPI. When the plan limit is reached, the session ends; Auralis never silently switches to a paid API key. Voice is not included in the plan and is billed to `OPENAI_API_KEY` when Live is enabled. OpenAI's [terms](https://openai.com/policies/sign-in-with-chatgpt-terms/) apply, including personal-account use and restrictions on sharing or resale.
+
+## Configuration
+
+On first run, Auralis creates a commented `settings.toml`. The complete defaults are in [defaults/settings.toml](defaults/settings.toml).
+
+| Key | What it controls |
+|---|---|
+| `[model] provider` | `openai`, `deepseek`, or a custom `[provider.<name>]` |
+| `[provider.*] model`, `effort`, `tier` | Model ID, reasoning effort, and service tier |
+| `[provider.*] live` | `""` disables Live and uses push-to-talk |
+| `[audio] microphone` | Part of the device name; empty selects the Windows default. `auralis mic` measures every device |
+| `[session] ask_first` | Ask before irreversible actions |
+| `[budget] daily_usd`, `total_usd` | Stop at an estimated cost; `0` means no limit |
+| `[log] keep_days`, `max_total_mb` | Local log retention, by default 14 days and 200 MB |
+
+Prompts and tool descriptions are ordinary files under `prompts\<provider>\`. `auralis prompt` prints what will be sent; `auralis restore` moves edited files to `backup-<time>\` and restores the defaults.
+
+### How early it acts
+
+With Live, Auralis begins reasoning while you are still speaking. The prompt asks the model to make reversible progress first—open an application or page, switch windows, park the pointer, or search the words heard so far—then correct course as more words arrive. Sending, deleting, and paying wait for a complete request and `ask_confirm`. Speech not addressed to the assistant is ignored.
+
+| Setting | Default | Earlier | Later |
+|---|---|---|---|
+| `[live] ask_every_ms` — minimum interval for new words | 1000 | 500 | 3000; `0` uses probability only |
+| `[live] act_gate` — confidence that an action is possible | 0.3 | 0.1 | 0.6 |
+| `[live] pause_ms` — look after a pause | 700 | 400 | 1200 |
+| `[live] gate` — confidence that speech is addressed to Auralis | 0.6 | Lower reacts to nearby conversation | 0.8 |
+| `prompts\<provider>\system.md`, section `# 听` | Make a reversible guess | | “Wait until the request is complete” |
+| `prompts\live\questions.toml`, `watch.md` | | What Live is asked and when it calls the model | |
+
+Every extra look is a request with a screenshot. For a conservative profile, set `ask_every_ms = 0` and `act_gate = 0.6`.
+
+<details>
+<summary>Why the defaults use a timer</summary>
+
+Live's audio-only confidence alone was unreliable for long requests. In 55 real requests of 25 or more characters, 26 began before the user finished speaking; one 90-character request never rose above 0.10. Across 1,234 speech segments, answers rated 0.3–0.6 led to an action about as often as answers above 0.6. In a small first trial, three long requests began 1.7–2.6 seconds after the first word, five to eight seconds before the utterance ended. The same 3.5 minutes of continuous use cost about USD 1.50 with an OpenAI API key and Live. Treat these as small-sample observations, not guarantees.
+
+Live's `speech_eagerness` remains unexposed because it affects how soon Live speaks; Auralis keeps Live silent.
+
+</details>
+
+### Setup by a coding agent
+
+Paste this into an agent that can run commands on your Windows PC:
+
+```text
+Set up Auralis (this repository) on my Windows PC.
+1. Read README.md and defaults/settings.toml. If there is a release, use its auralis.exe; otherwise inspect Rust,
+   VS 2022 Build Tools with C++, and CMake, report anything missing, and build with `cargo build --release`.
+2. Put auralis.exe in a dedicated folder and run `auralis check` there.
+3. Ask whether I want an OpenAI API key, a ChatGPT plan, or DeepSeek, then edit settings.toml accordingly.
+   Never ask me to paste a key into chat; tell me which environment variable or .env line to fill in myself.
+4. If the default microphone is wrong, run `auralis mic` and set [audio] microphone.
+5. Start with `auralis run` (dry run). Add `--execute` only when I explicitly ask.
+Later, edit settings.toml and prompts/<provider>/ and restart; `auralis restore` restores defaults.
+```
+
+## Architecture
+
+```mermaid
+flowchart LR
+  mic[Microphone] --> listener[listener / live_rtc<br>gpt-live-1.2, WebRTC]
+  mic --> ptt[push_to_talk<br>transcriber]
+  mic --> asr[DeepSeek ASR<br>local segmentation]
+  kb[Terminal input] --> agent
+  asr -->|text| agent
+  screen[DXGI desktop duplication] --> frames[(FrameStore)]
+  frames --> listener
+  listener -->|transcript, decisions| agent
+  ptt -->|text| agent
+  frames --> agent[agent<br>single-threaded state machine]
+  agent -->|screenshot, events| vision[vision / conversation]
+  vision <-->|streamed tool calls| api[(OpenAI / DeepSeek)]
+  vision -->|actions| agent
+  agent --> executor --> input[SendInput]
+  agent --> annotate[annotate / Direct2D]
+  frames --> executor
+  hook[input_hook] -->|user input| executor
+  hook --> agent
+```
+
+All orchestration lives in one event loop in [agent.rs](src/agent.rs). Capture, execution, drawing, input hooks, audio, and networking run in their own threads or tasks and communicate through channels.
+
+| Layer | Modules | Responsibility |
+|---|---|---|
+| **Orchestration** | [agent.rs](src/agent.rs), [push_to_talk.rs](src/push_to_talk.rs) | Request timing, context, valid answers, retries, confirmation, stopping |
+| **Models** | [vision.rs](src/vision.rs), [conversation.rs](src/conversation.rs), [crops.rs](src/crops.rs) | Requests, streaming parser, WebSocket continuation, enlarged crops |
+| **Actions** | [action.rs](src/action.rs), [prompts.rs](src/prompts.rs) | Tool schemas, incremental JSON, prompt files |
+| **Voice** | [listener.rs](src/listener.rs), [live_rtc.rs](src/live_rtc.rs), [transcriber.rs](src/transcriber.rs), [audio.rs](src/audio.rs) | Live media, H.264/Opus over WebRTC, transcription, microphone capture |
+| **Screen** | [capture.rs](src/capture.rs), [frame.rs](src/frame.rs), [displays.rs](src/displays.rs) | Capture, change and settle detection, coordinate mapping, multi-display |
+| **Execution** | [executor.rs](src/executor.rs), [input.rs](src/input.rs), [pointer_lease.rs](src/pointer_lease.rs), [overlay.rs](src/overlay.rs) | Pointer path, pre-action checks, `SendInput`, pointer loan, overlay |
+| **Annotations** | [annotate.rs](src/annotate.rs), [annotate_window.rs](src/annotate_window.rs), [track.rs](src/track.rs) | Desktop markings, moving-content tracking, Direct2D rendering |
+| **Identity** | [auth.rs](src/auth.rs), [key.rs](src/key.rs), [chatgpt.rs](src/chatgpt.rs), [wincrypt.rs](src/wincrypt.rs) | API keys, ChatGPT OAuth/PKCE, DPAPI |
+| **Operations** | [ledger.rs](src/ledger.rs), [log.rs](src/log.rs) | Cost accounting and limits, local logs and retention |
+
+### Life of a request
+
+1. **Speech.** Live streams a transcript plus two probabilities for each new fragment: whether it is addressed to Auralis and whether a step can be taken now. A screenshot request starts when actionability reaches `act_gate`, and at each `ask_every_ms` interval while new words arrive. Push-to-talk transcribes a complete utterance when the key is released; the DeepSeek always-on workflow feeds completed utterances through standard input.
+2. **Parallel reasoning.** When `quick = true`, a text-only request that may open apps, clear annotations, or wait runs beside the screenshot request. Whichever produces the first valid action wins.
+3. **Fresh screenshot.** The newest frame of the active display is scaled and encoded as JPEG in about 10 ms. OpenAI requests start at the pixel count of a 1067×600 image and may request clear detail up to 1920×1080; DeepSeek receives the largest size it does not downscale (1722×966 for 16:9).
+4. **Streaming execution.** Tool arguments are parsed as they arrive. Each completed step can run while the model is still writing the rest of the answer.
+5. **Checks before every input.** A step is refused if the foreground window changed, the display changed, the target area no longer matches the screenshot, an annotation covers the target, or the user is holding a modifier key. The reason and a fresh screenshot go back to the model.
+6. **Settle and continue.** After an action, Auralis waits for a visible change, then waits for the screen to remain quiet for `quiet_ms`, capped at `max_settle_ms`, before asking again. Repeated foreground instability is debounced and backed off, and stale screen-wait events cannot revive an earlier task.
+7. **End.** The model calls `done`, `reply`, or `wait`; Auralis does not independently assume that a task is complete.
+
+### Action model
+
+Input goes through one function, `act`, containing a list of steps:
+
+```json
+{
+  "name": "act",
+  "arguments": {
+    "steps": [
+      {"do": "click", "x": 312, "y": 88},
+      {"do": "type_text", "text": "weather tomorrow"},
+      {"do": "hotkey", "keys": "enter"},
+      {"do": "wait"}
+    ]
+  }
+}
+```
+
+A single function with a list lets the model return a whole sequence instead of one step per response. On the simulated keypad, nine clicks took 2.6 seconds in one answer and 10.9 seconds one by one.
+
+Available input steps: `click`, `double_click`, `right_click`, `move`, `drag`, `hold`, `release`, `scroll`, `type_text`, `hotkey`, `open_app`, `pause`, `wait`, `task`, `take_note`. Annotation functions: `draw`, `label`, `edit_text`, `move_mark`, `restyle`, `erase`. Screen functions: `look_closer`, `look_back`, `switch_display`. Flow functions: `ask_confirm`, `reply`, `wait`, `done`.
+
+Coordinates refer to pixels in the screenshot sent with that request, then map through display scaling and orientation to physical pixels and the virtual desktop. Displays may have different resolutions, scaling, orientations, or negative origins and can be connected or removed while Auralis runs.
+
+### Providers
+
+| | OpenAI API key | OpenAI ChatGPT plan | DeepSeek |
+|---|---|---|---|
+| **Transport** | Responses API over one WebSocket with HTTP fallback | Same | Responses-style API over HTTP |
+| **Context** | `previous_response_id` within the connection; `store: false` | Same | Full conversation in every request |
+| **Long sessions** | Restart from a state summary at `keep_tokens` | Same | Same, with a smaller limit |
+| **Small text** | Model may request a larger screenshot | Same | Model may request an enlarged crop |
+| **Request form** | Plain tools, `service_tier: fast` | Namespaced tools, `service_tier: priority`, some fields omitted | Plain tools |
+
+A custom provider selects its protocol with `api = "openai"` or `api = "deepseek"` and receives its own prompt directory.
+
+## Historical performance reference
+
+The figures below are historical observations carried over from the pre-Auralis 0.1 codebase. They were not re-measured for 0.2.0 and are not part of the current verification results. Samples were small, and provider models, pricing, and latency can change; use this table only for rough orientation and confirm current rates with your provider.
+
+| Path | Observation |
+|---|---|
+| OpenAI `gpt-6.1-terra`, `fast`, request to first action | 0.75–0.85 s |
+| Text-only request to open an app | About 0.5 s |
+| ChatGPT plan vs API key, same screenshot request | 0.36 s slower at the median across 12 pairs |
+| DeepSeek `deepseek-flash`, `effort = "low"` | 1.5–1.6 s median to first action; 1.2 s with `none` |
+| Complete real-world OpenAI step | 2.4 s average: settle 0.37, encode 0.01, upload/queue 0.43, first action 0.60, input 0.23, extra looks 0.80 |
+| OpenAI request cost | About USD 0.006 with a screenshot; about USD 0.0013 text-only |
+| OpenAI Live | USD 0.05 per minute; USD 0.07 with screen watching |
+
+The defaults deliberately trade throughput against cost and responsiveness:
+
+- OpenAI uses `effort = "none"` because most steps are perception rather than deep reasoning. When Live identifies planning work, the first request uses `think`.
+- `tier = "fast"` costs twice as much and saves roughly one second per request.
+- A 600-line screenshot reduces upload and token cost; the model asks for more detail when needed.
+- DeepSeek is the lower-cost choice for short, direct requests. Evaluate it on a representative set of your own tasks before relying on it for important workflows.
+
+## Safety
+
+- Without `--execute`, Auralis sends no mouse or keyboard input.
+- `Esc Esc`, the on-screen stop button, and `Ctrl+C` stop immediately and release held keys. Your click, scroll, or key press pauses a task; moving the pointer does not.
+- `ask_first = true` instructs the model to call `ask_confirm` before sending, deleting, or paying. This is a prompt-level control, not a hard technical boundary.
+- Prompt injection remains possible even though screen text is declared as content rather than instructions. Do not run unattended on untrusted pages.
+- Run Auralis as administrator only when needed. Even then, UAC dialogs and the lock screen cannot be automated.
+
+## Privacy
+
+Auralis has no project-operated server and no telemetry. Data travels directly from your PC to the provider you choose, under your account and its terms:
+
+- **Live:** microphone audio, plus screen video when `watch = true`, stream to OpenAI for the duration of the session.
+- **Push-to-talk:** audio recorded while the key is held goes to the transcription service.
+- **Each step:** a screenshot of one display and the conversation text go to the selected model. OpenAI requests use `store: false`, but the provider's own retention rules still apply.
+- **Always-on voice:** each detected utterance goes to DeepSeek ASR; recognized text is sent to the local Auralis process. The listener logs lengths, while the agent log may include recognized text.
+
+Earlier screenshots stay in memory. Screenshots are never written to disk. Local run logs contain lengths rather than speech content by default unless `[log] text = true` is enabled.
+
+## Known limits
+
+- The interface, default prompts, and local stop/confirm wording are Chinese; other spoken confirmations should use the hotkey.
+- A model sees one display at a time and can switch between displays.
+- Screenshot detail is capped at the equivalent of 1920×1080. Small text on a 4K display at 100% scaling can be hard for OpenAI models to read; DeepSeek can request enlarged crops.
+- Protected content, including DRM video and some password managers, appears black in captures.
+- Remote desktop sessions, virtual machines, and laptops that force Auralis onto a GPU without display output may not support desktop duplication.
+- Upright displays and hot-plug display changes are covered by offline tests, not real hardware testing.
+- During real multi-display or foreground-window switching, Auralis has previously exited in Windows runtime code with `0xC0000005`. Foreground debouncing, backoff, request generation checks, and pre-input window checks are in place, but this path still needs further hardening. Save work and rehearse important tasks before enabling `--execute`.
+- Only Windows x64 is built. x86 is unsupported, and ARM64 is expected to require x64 emulation and has not been tested.
+- Cost figures are estimates from published prices, not provider invoices.
+- Some timing-sensitive tests are not reliable under heavy parallel load. Run the test suite with `--test-threads=1` for deterministic results.
+
+## Development
+
+```powershell
+cargo test -- --test-threads=1
+```
+
+The test suite is offline. Local stand-ins impersonate the APIs, and [sim.rs](src/sim.rs) replaces the desktop with still pictures and rules such as “a click in this region shows that picture.” Timing tests are intended for the debug profile; do not add `--release`.
+
+The simulator also works with a real model for manual runs, which incur usage charges:
+
+```powershell
+.\target\release\auralis.exe run --provider deepseek --sim testdata\sim\sim.json --say "打开计算器" --once 60
+```
+
+Images in `testdata/sim` are produced by the scripts in [tools](tools) using Python and Playwright. Before distributing a binary, generate the dependency notices:
+
+```powershell
+python tools\third_party.py THIRD-PARTY-LICENSES.txt
+```
+
+Ship `THIRD-PARTY-LICENSES.txt` with the release. Rust embeds dependency source paths in the executable, including parts of your Windows user path; set `CARGO_HOME` outside your user profile when producing a release build.
+
+## License
+
+[MIT](LICENSE). Auralis is not affiliated with or endorsed by OpenAI or DeepSeek. Product names belong to their respective owners.

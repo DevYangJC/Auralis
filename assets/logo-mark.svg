@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-labelledby="title desc">
+  <title id="title">Auralis logo</title>
+  <desc id="desc">A luminous abstract letter A formed by aurora arcs and a precision pointer reticle.</desc>
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="34%" r="82%">
+      <stop offset="0" stop-color="#173354"/>
+      <stop offset="0.48" stop-color="#0B1C33"/>
+      <stop offset="1" stop-color="#07111F"/>
+    </radialGradient>
+    <linearGradient id="aurora" x1="32" y1="24" x2="224" y2="232" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#38D9FF"/>
+      <stop offset="0.52" stop-color="#7D9BFF"/>
+      <stop offset="1" stop-color="#9A7BFF"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="88" y1="148" x2="174" y2="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F8E7BD"/>
+      <stop offset="1" stop-color="#D6AE67"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#38D9FF" stop-opacity=".28"/>
+      <stop offset=".55" stop-color="#7D9BFF" stop-opacity=".10"/>
+      <stop offset="1" stop-color="#7D9BFF" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="glow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="7" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <clipPath id="tile">
+      <rect x="8" y="8" width="240" height="240" rx="58"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#tile)">
+    <rect x="8" y="8" width="240" height="240" rx="58" fill="url(#bg)"/>
+    <circle cx="128" cy="118" r="110" fill="url(#halo)"/>
+    <path d="M-8 218C42 154 83 152 121 182c38 30 85 27 143-34v118H-8Z" fill="#38D9FF" opacity=".055"/>
+    <path d="M-4 72C47 30 88 21 130 44c36 20 74 10 130-25v83C191 151 145 155 108 133 66 108 36 111-4 142Z" fill="#8B7CFF" opacity=".07"/>
+
+    <circle cx="128" cy="128" r="94" fill="none" stroke="#C9D7EE" stroke-opacity=".14" stroke-width="1.5"/>
+    <path d="M64 112A72 72 0 0 1 176 74" fill="none" stroke="url(#aurora)" stroke-width="3" stroke-linecap="round" opacity=".72"/>
+    <path d="M195 145A72 72 0 0 1 86 185" fill="none" stroke="#E9C88A" stroke-width="2" stroke-linecap="round" opacity=".64"/>
+    <path d="M128 35v16M128 205v16M35 128h16M205 128h16" stroke="#EAF3FF" stroke-width="2" stroke-linecap="round" opacity=".34"/>
+
+    <g filter="url(#glow)">
+      <path d="M171 186 133 78c-2.3-6.8-9.7-6.8-12 0l-38 108" fill="none" stroke="url(#aurora)" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M83 160h90" fill="none" stroke="url(#gold)" stroke-width="10" stroke-linecap="round"/>
+    </g>
+    <path d="M131 52 147 69l-16 17-16-17Z" fill="#07111F" stroke="url(#aurora)" stroke-width="3"/>
+    <circle cx="131" cy="69" r="5" fill="#F5F7FB"/>
+  </g>
+  <rect x="8.75" y="8.75" width="238.5" height="238.5" rx="57.25" fill="none" stroke="#D9E7FA" stroke-opacity=".18" stroke-width="1.5"/>
+</svg>
