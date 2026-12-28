@@ -8,6 +8,7 @@ use crate::annotate::Watch;
 use crate::keys::{Combo, ENTER, TAB, modifier};
 use crate::pointer_lease::{Lease, Point};
 use crate::overlay::{Tip, way_in};
+use crate::uia::{self, ActResult, FollowUp, Snapshot};
 use futures_util::FutureExt;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -57,6 +58,14 @@ Other windows and the taskbar can still be clicked. It would work if the user st
 /// Changed samples near the target, or anywhere for typing, that count as a small reaction; a blinking caret stays below.
 const SMALL_CHANGE: u32 = 24;
 pub const OTHER_WINDOW: Why = ("another window came to the front after your screenshot", "前台窗口已切换");
+pub const ELEMENT_STALE: Why = (
+    "the UIA element changed or disappeared after your screenshot; nothing was pressed",
+    "UIA 元素已变化或消失，未执行操作",
+);
+const ELEMENT_REFUSED: Why = (
+    "the UIA element action was refused; look again and choose another way",
+    "UIA 元素操作被拒绝，请重新查看画面并换一种方式",
+);
 const OTHER_DISPLAY: Why = ("the view moved to another screen after your screenshot", "画面已切换到另一块屏幕");
 pub const TARGET_CHANGED: Why = ("the target area changed after your screenshot", "目标区域已变化");
 const MARKS_CHANGED: Why = ("your marks on the screen changed after your screenshot; look at a fresh one before clicking", "标注已变化，需要新截图");
@@ -87,6 +96,8 @@ pub struct Basis {
     pub foreground: u64,
     /// Which marks of ours were on the screen, as `Watch::rev` counts them.
     pub marks: u64,
+    /// UI Automation elements captured for this screenshot and foreground process instance.
+    pub uia: Option<Arc<Snapshot>>,
     /// The answer before this one was sent back because its target had changed. That is done once and not again and again: on a screen
     /// that does not keep still nothing would ever be pressed.
     pub insist: bool,
@@ -116,6 +127,7 @@ impl Next {
         let v = a.map_or(0, |a| match a {
             Action::Pause { .. } => Self::PAUSE,
             Action::Wait { .. } => Self::WAIT,
+            a if a.is_element() => Self::POINTER,
             a if a.point().is_some() && !again => Self::POINTER,
             _ => Self::KEYS,
         });
@@ -549,6 +561,10 @@ impl Executor {
     /// for the click, only for the model, which cannot see what it would press.
     fn marks_agree(&self, a: &Action, b: &Basis) -> Result<(), Kind> {
         let Some((x, y)) = a.point().filter(|_| a.presses()) else { return Ok(()) };
+        self.marks_agree_at(x, y, b)
+    }
+
+    fn marks_agree_at(&self, x: i32, y: i32, b: &Basis) -> Result<(), Kind> {
         if let Some(id) = self.marks.cover_at(x, y) {
             return Err(Kind::Covered(id));
         }
@@ -683,8 +699,107 @@ impl Executor {
                 }
                 Ok(changed)
             }
+            Action::ClickElement { .. } | Action::FocusElement { .. } | Action::TypeElement { .. } => {
+                self.element(gen_, a, basis, started)
+            }
             // what comes after scrolling is compared with the picture, so that has to have come to rest
             _ => self.press_and_release(gen_, a, Some(basis), started, !matches!(a, Action::Scroll { .. })),
+        }
+    }
+
+    /// Revalidate the bound UIA snapshot and carry out one semantic element action.
+    ///
+    /// UIA patterns run here, on the executor thread, only after the same foreground, display, generation,
+    /// elevation and user-input checks as pointer actions. If the backend cannot use a pattern, its follow-up
+    /// goes back through `press_and_release` so a revalidated click or real keyboard input still crosses the
+    /// executor's full safety boundary.
+    fn element(&mut self, gen_: u64, a: &Action, basis: &Basis, started: &mut Option<Instant>) -> Result<bool, Kind> {
+        let snapshot = basis.uia.as_deref().ok_or(Kind::Stale(ELEMENT_STALE))?;
+        let id = a.element_id().ok_or(Kind::Failed(ELEMENT_REFUSED))?;
+        let text = match a {
+            Action::TypeElement { text, .. } => Some(text.as_str()),
+            _ => None,
+        };
+        if text.is_some() && snapshot.get(id).is_none_or(|el| el.secure) {
+            return Err(Kind::Failed(ELEMENT_REFUSED));
+        }
+        if self.practice {
+            return Err(Kind::Stale(ELEMENT_STALE));
+        }
+        if !self.grip.keys.is_empty() {
+            return Err(Kind::Failed(KEYS_DOWN));
+        }
+        if self.grip.button.is_some() {
+            return Err(Kind::Failed(BUTTON_DOWN));
+        }
+        self.live(gen_)?;
+        self.check(basis, None)?;
+        if let Some(element) = snapshot.get(id) {
+            let (x, y) = element.centre();
+            self.marks_agree_at(x, y, basis)?;
+        }
+        if self.body.out_of_reach() {
+            return Err(Kind::Failed(OUT_OF_REACH));
+        }
+        // Held modifiers would alter a real click, while a UIA pattern would ignore them. Hold off until the user lets go.
+        let t0 = Instant::now();
+        while self.body.modifiers_held() {
+            if t0.elapsed() > Duration::from_millis(600) {
+                return Err(Kind::Stale(KEY_HELD));
+            }
+            nap(20);
+            self.live(gen_)?;
+        }
+        self.wait_for_mouse(gen_)?;
+        self.live(gen_)?;
+        self.check(basis, None)?;
+        started.get_or_insert_with(Instant::now);
+        let before = self.store.latest();
+        let result = match a {
+            Action::ClickElement { id } => uia::click(snapshot, *id),
+            Action::FocusElement { id } => uia::focus(snapshot, *id),
+            Action::TypeElement { id, text } => uia::type_text(snapshot, *id, text),
+            _ => unreachable!("element action expected"),
+        };
+        self.live(gen_)?;
+        self.finish_uia(gen_, a, basis, result, before, started)
+    }
+
+    /// Turn a backend result into either a completed UIA action or a follow-up that still uses the normal
+    /// input path. A stale or refused UIA result never guesses a coordinate from an old table.
+    fn finish_uia(
+        &mut self,
+        gen_: u64,
+        a: &Action,
+        basis: &Basis,
+        result: ActResult,
+        before: Option<Arc<Frame>>,
+        started: &mut Option<Instant>,
+    ) -> Result<bool, Kind> {
+        let text = match a {
+            Action::TypeElement { text, .. } => text.clone(),
+            _ => String::new(),
+        };
+        match result {
+            ActResult::Done { .. } => {
+                self.last_press = Instant::now();
+                self.finish_after_effect(gen_, a, before, true)
+            }
+            ActResult::FollowUp { follow_up: FollowUp::ClickAt((x, y)), .. } => {
+                self.press_and_release(gen_, &Action::Click { x, y }, Some(basis), started, true)
+            }
+            ActResult::FollowUp { follow_up: FollowUp::TypeKeys, .. } if matches!(a, Action::TypeElement { .. }) => {
+                self.press_and_release(gen_, &Action::Type { text }, Some(basis), started, true)
+            }
+            ActResult::FollowUp { follow_up: FollowUp::ClickAndTypeAt((x, y)), .. } if matches!(a, Action::TypeElement { .. }) => {
+                let clicked = self.press_and_release(gen_, &Action::Click { x, y }, Some(basis), started, false)?;
+                self.live(gen_)?;
+                let typed = self.press_and_release(gen_, &Action::Type { text }, Some(basis), started, true)?;
+                Ok(clicked || typed)
+            }
+            ActResult::Stale("foreground_changed" | "process_changed") => Err(Kind::Stale(OTHER_WINDOW)),
+            ActResult::Stale(_) => Err(Kind::Stale(ELEMENT_STALE)),
+            ActResult::Refused(_) | ActResult::FollowUp { .. } => Err(Kind::Failed(ELEMENT_REFUSED)),
         }
     }
 
@@ -705,6 +820,11 @@ impl Executor {
     fn press_and_release(&mut self, gen_: u64, a: &Action, basis: Option<&Basis>, started: &mut Option<Instant>, whole: bool) -> Result<bool, Kind> {
         let before = self.store.latest();
         self.press(gen_, a, basis, started)?;
+        self.finish_after_effect(gen_, a, before, whole)
+    }
+
+    /// Wait for the reaction to a UIA pattern or normal input and report whether the screen visibly changed.
+    fn finish_after_effect(&mut self, gen_: u64, a: &Action, before: Option<Arc<Frame>>, whole: bool) -> Result<bool, Kind> {
         self.free();
         self.body.finished(a);
         if matches!(a, Action::Hold { .. }) {
@@ -718,7 +838,7 @@ impl Executor {
         if next() != 0 && !gone() {
             self.hurried = true;
             // a target that was on the picture already can be pressed at once; the keyboard needs the focus in its place first
-            if next() == Next::KEYS || a.point().is_none() {
+            if next() == Next::KEYS || a.point().is_none() && !a.is_element() {
                 let s = self.before_keys(a);
                 opens = matches!(a, Action::Hotkey { keys } if has_win(keys));
                 moved = self.store.settle(self.last_press, s, gone);
@@ -1008,6 +1128,11 @@ mod tests {
 
     fn rig_with(speed: Speed, practice: bool) -> Rig {
         let ms = Duration::from_millis;
+        rig_with_settle(speed, practice, Settle { first: ms(30), quiet: ms(20), max: ms(100) })
+    }
+
+    fn rig_with_settle(speed: Speed, practice: bool, settle: Settle) -> Rig {
+        let ms = Duration::from_millis;
         let (s, store, gen_) = (Arc::new(Shared::default()), Arc::new(FrameStore::default()), Arc::new(AtomicU64::new(1)));
         store.push(flat(800, 600, 200));
         let lease = Arc::new(Lease::default());
@@ -1022,7 +1147,7 @@ mod tests {
             patience: ms(200),
             store: store.clone(),
             speed,
-            settle: Settle { first: ms(30), quiet: ms(20), max: ms(100) },
+            settle,
             generation: gen_.clone(),
             reserved: vec![Combo::parse("ctrl+alt+shift+enter").unwrap()],
             aimed: None,
@@ -1038,7 +1163,7 @@ mod tests {
         };
         let ((tx, jrx), (otx, rx)) = (channel(), channel());
         let thread = std::thread::spawn(move || h.run(jrx, move |o| drop(otx.send(o))));
-        let basis = Basis { frame: store.latest().unwrap(), foreground: 0, marks: 0, insist: false };
+        let basis = Basis { frame: store.latest().unwrap(), foreground: 0, marks: 0, uia: None, insist: false };
         Rig { s, store, gen_, lease, tx, rx, basis, ink, next, thread }
     }
 
@@ -1231,11 +1356,17 @@ mod tests {
 
     #[test]
     fn a_waiting_step_shortens_the_look_at_the_screen() {
-        let r = rig(Speed::Fast);
+        // Keep a wide gap between the hurried click (no settle) and a normal look (150 ms),
+        // while leaving enough scheduling headroom under parallel test runs.
+        let r = rig_with_settle(
+            Speed::Fast,
+            false,
+            Settle { first: Duration::from_millis(150), quiet: Duration::from_millis(20), max: Duration::from_millis(400) },
+        );
         let key = |k: &str| Action::Hotkey { keys: k.into() };
         r.next.set(Some(&Action::Click { x: 9, y: 9 }), false);
         let o = r.outcome(Action::Click { x: 400, y: 300 });
-        assert!(o.hurried && o.acted.elapsed() < Duration::from_millis(45), "{:?}", o.acted.elapsed());
+        assert!(o.hurried && o.acted.elapsed() < Duration::from_millis(100), "{:?}", o.acted.elapsed());
         r.next.set(Some(&key("enter")), false);
         let o = r.outcome(Action::Type { text: "ab".into() });
         assert!(o.hurried && o.kind == Kind::Done { changed: false }, "typing goes on even if nothing is to be seen");
@@ -1680,5 +1811,157 @@ mod tests {
             assert!(first < 60, "{sp:?} starts gently: {first}");
         }
         assert!(path((5, 5), (5, 5), Speed::Fast).0.is_empty());
+    }
+
+    fn uia_snapshot(secure: bool, rect: [i32; 4]) -> Arc<Snapshot> {
+        let target = uia::Target { foreground: 0, pid: 42, start_time: 99 };
+        let view = uia::View { x: 0, y: 0, w: 800, h: 600, sent: (800, 600) };
+        Arc::new(Snapshot {
+            foreground: 0,
+            pid: target.pid,
+            start_time: target.start_time,
+            region: [0, 0, 800, 600],
+            sent: (800, 600),
+            target,
+            view,
+            elements: vec![uia::Element {
+                id: 1,
+                handle: 0,
+                role: if secure { "secure".into() } else { "button".into() },
+                name: if secure { String::new() } else { "Save".into() },
+                automation_id: if secure { String::new() } else { "save".into() },
+                help_text: String::new(),
+                value: String::new(),
+                enabled: !secure,
+                focused: false,
+                secure,
+                rect,
+                dialog: None,
+                covered: false,
+                patterns: uia::Patterns::default(),
+            }],
+            truncated: false,
+        })
+    }
+
+    /// An executor which is not running on its own thread, for checking UIA result handling synchronously.
+    fn bare_uia(snapshot: Arc<Snapshot>) -> (Executor, Arc<Shared>, Basis) {
+        let ms = Duration::from_millis;
+        let (s, store, gen_) = (Arc::new(Shared::default()), Arc::new(FrameStore::default()), Arc::new(AtomicU64::new(1)));
+        store.push(flat(800, 600, 200));
+        let ink = Ink::unseen(|_| ());
+        let e = Executor {
+            body: Box::new(FakeBody { at: HOME, s: s.clone(), held: vec![], buttons: vec![] }),
+            tip: Tip::default(),
+            marks: ink.watch.clone(),
+            lease: Default::default(),
+            still: ms(50),
+            patience: ms(200),
+            store: store.clone(),
+            speed: Speed::Fast,
+            settle: Settle { first: ms(30), quiet: ms(20), max: ms(100) },
+            generation: gen_,
+            reserved: vec![],
+            aimed: None,
+            practice: false,
+            last_press: Instant::now(),
+            hurried: false,
+            rested: false,
+            drifted: false,
+            next: Default::default(),
+            follows: false,
+            grip: Grip::default(),
+            search: false,
+        };
+        let basis = Basis { frame: store.latest().unwrap(), foreground: 0, marks: 0, uia: Some(snapshot), insist: false };
+        (e, s, basis)
+    }
+
+    #[test]
+    fn uia_actions_require_a_table_and_refuse_secure_or_covered_targets() {
+        let r = rig(Speed::Fast);
+        assert_eq!(r.go(Action::ClickElement { id: 1 }), Kind::Stale(ELEMENT_STALE));
+        assert!(r.events().is_empty());
+
+        let mut r = rig(Speed::Fast);
+        r.basis.uia = Some(uia_snapshot(true, [380, 290, 40, 20]));
+        assert_eq!(r.go(Action::TypeElement { id: 1, text: "secret".into() }), Kind::Failed(ELEMENT_REFUSED));
+        assert!(r.events().is_empty(), "no UIA pattern, click or key reaches a secure field");
+
+        let mut r = rig(Speed::Fast);
+        r.basis.uia = Some(uia_snapshot(false, [380, 290, 40, 20]));
+        r.ink.run(text("t1", (375.0, 285.0), "cover"));
+        r.basis.marks = r.ink.watch.rev();
+        assert_eq!(r.go(Action::ClickElement { id: 1 }), Kind::Covered("t1".into()));
+        assert!(r.events().is_empty(), "the covered target is refused before UIA can act on it");
+    }
+
+    #[test]
+    fn uia_results_use_only_revalidated_followups_and_never_guess() {
+        let snap = uia_snapshot(false, [380, 290, 40, 20]);
+        let (mut e, s, basis) = bare_uia(snap.clone());
+        let mut started = None;
+        let stale = e.finish_uia(1, &Action::ClickElement { id: 1 }, &basis, ActResult::Stale("element_changed"), None, &mut started);
+        assert_eq!(stale, Err(Kind::Stale(ELEMENT_STALE)));
+        let foreground = e.finish_uia(1, &Action::ClickElement { id: 1 }, &basis, ActResult::Stale("foreground_changed"), None, &mut started);
+        assert_eq!(foreground, Err(Kind::Stale(OTHER_WINDOW)));
+        let process = e.finish_uia(1, &Action::ClickElement { id: 1 }, &basis, ActResult::Stale("process_changed"), None, &mut started);
+        assert_eq!(process, Err(Kind::Stale(OTHER_WINDOW)));
+        let refused = e.finish_uia(1, &Action::ClickElement { id: 1 }, &basis, ActResult::Refused("uia_action_refused"), None, &mut started);
+        assert_eq!(refused, Err(Kind::Failed(ELEMENT_REFUSED)));
+        let wrong = e.finish_uia(1, &Action::ClickElement { id: 1 }, &basis, ActResult::FollowUp { via: Some("ax-focus"), follow_up: FollowUp::TypeKeys }, None, &mut started);
+        assert_eq!(wrong, Err(Kind::Failed(ELEMENT_REFUSED)));
+        assert!(s.events.lock().unwrap().is_empty());
+
+        let done = e.finish_uia(1, &Action::ClickElement { id: 1 }, &basis, ActResult::Done { via: "ax-press" }, None, &mut started);
+        assert_eq!(done, Ok(false));
+        assert!(s.events.lock().unwrap().is_empty(), "a UIA pattern uses no pointer or keyboard injection");
+
+        let click = e.finish_uia(
+            1,
+            &Action::ClickElement { id: 1 },
+            &basis,
+            ActResult::FollowUp { via: None, follow_up: FollowUp::ClickAt((400, 300)) },
+            None,
+            &mut started,
+        );
+        assert_eq!(click, Ok(false));
+        assert_eq!(std::mem::take(&mut *s.events.lock().unwrap()), ["to 400,300", "Left down", "Left up", "to 30,40"]);
+
+        let keys = e.finish_uia(
+            1,
+            &Action::TypeElement { id: 1, text: "a".into() },
+            &basis,
+            ActResult::FollowUp { via: Some("ax-focus"), follow_up: FollowUp::TypeKeys },
+            None,
+            &mut started,
+        );
+        assert_eq!(keys, Ok(false));
+        assert_eq!(std::mem::take(&mut *s.events.lock().unwrap()), ["u61"]);
+
+        let both = e.finish_uia(
+            1,
+            &Action::TypeElement { id: 1, text: "b".into() },
+            &basis,
+            ActResult::FollowUp { via: None, follow_up: FollowUp::ClickAndTypeAt((400, 300)) },
+            None,
+            &mut started,
+        );
+        assert_eq!(both, Ok(false));
+        assert_eq!(std::mem::take(&mut *s.events.lock().unwrap()), ["to 400,300", "Left down", "Left up", "to 30,40", "u62"]);
+
+        let (mut e, s, mut basis) = bare_uia(snap);
+        basis.foreground = 7;
+        s.fg.store(9, Ordering::Relaxed);
+        let switched = e.finish_uia(
+            1,
+            &Action::ClickElement { id: 1 },
+            &basis,
+            ActResult::FollowUp { via: None, follow_up: FollowUp::ClickAt((400, 300)) },
+            None,
+            &mut started,
+        );
+        assert_eq!(switched, Err(Kind::Stale(OTHER_WINDOW)));
+        assert!(s.events.lock().unwrap().is_empty());
     }
 }

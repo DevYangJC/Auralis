@@ -14,9 +14,10 @@
   <a href="#license">License</a>
 </p>
 
-**Auralis turns natural speech into careful desktop action.** You say what you want; a vision model reads the current screen, operates the mouse and keyboard, or draws directly on the desktop. It is a single Rust executable for Windows, with no browser extension and no accessibility API: the model sees a screenshot and returns coordinates.
+**Auralis turns natural speech into careful desktop action.** You say what you want; a vision model reads the current screen, operates the mouse and keyboard, or draws directly on the desktop. It is a single Rust executable for Windows, with no browser extension: the model sees a screenshot and, alongside it, a read-only UI Automation element table that lists the target app's controls as stable semantic targets.
 
 - **See and act.** OpenAI or DeepSeek models turn the current display into click, type, scroll, drag, and launch actions.
+- **Name the target, not the pixels.** The model can reference a control by its element number (`#N`) from the UI Automation element table; screenshots remain the visual fallback for layout and state.
 - **Hear in your own rhythm.** Use an always-on Live session, hold-to-talk transcription, terminal input, or an always-on DeepSeek voice workflow for purely spoken control.
 - **Skip the model for exact commands.** Common tab, history, edit, zoom, and allowlisted app commands run directly through the same checked executor.
 - **Stay in command.** Auralis has its own pointer and borrows the system pointer only for the instant of a click. Your click, wheel movement, or key press pauses automation.
@@ -300,6 +301,7 @@ All orchestration lives in one event loop in [agent.rs](src/agent.rs). Capture, 
 | **Actions** | [action.rs](src/action.rs), [prompts.rs](src/prompts.rs) | Tool schemas, incremental JSON, prompt files |
 | **Voice** | [listener.rs](src/listener.rs), [live_rtc.rs](src/live_rtc.rs), [transcriber.rs](src/transcriber.rs), [audio.rs](src/audio.rs) | Live media, H.264/Opus over WebRTC, transcription, microphone capture |
 | **Screen** | [capture.rs](src/capture.rs), [frame.rs](src/frame.rs), [displays.rs](src/displays.rs) | Capture, change and settle detection, coordinate mapping, multi-display |
+| **Accessibility** | [uia.rs](src/uia.rs), [uia_win.rs](src/uia_win.rs) | Foreground UI Automation snapshot, privacy trimming, numbered element table, stale-target verification |
 | **Execution** | [executor.rs](src/executor.rs), [input.rs](src/input.rs), [pointer_lease.rs](src/pointer_lease.rs), [overlay.rs](src/overlay.rs) | Pointer path, pre-action checks, `SendInput`, pointer loan, overlay |
 | **Annotations** | [annotate.rs](src/annotate.rs), [annotate_window.rs](src/annotate_window.rs), [track.rs](src/track.rs) | Desktop markings, moving-content tracking, Direct2D rendering |
 | **Identity** | [auth.rs](src/auth.rs), [key.rs](src/key.rs), [chatgpt.rs](src/chatgpt.rs), [wincrypt.rs](src/wincrypt.rs) | API keys, ChatGPT OAuth/PKCE, DPAPI |
@@ -310,9 +312,9 @@ All orchestration lives in one event loop in [agent.rs](src/agent.rs). Capture, 
 1. **Speech.** Live streams a transcript plus two probabilities for each new fragment: whether it is addressed to Auralis and whether a step can be taken now. A screenshot request starts when actionability reaches `act_gate`, and at each `ask_every_ms` interval while new words arrive. Push-to-talk transcribes a complete utterance when the key is released; the DeepSeek always-on workflow feeds completed utterances through standard input.
 2. **Exact shortcuts.** With `[model] instant = true`, a whole sentence that matches the fixed command table becomes one normal executor step without starting a model request. Everything else continues to the model path below.
 3. **Parallel reasoning.** When `quick = true`, a text-only request that may open apps, clear annotations, or wait runs beside the screenshot request. Whichever produces the first valid action wins.
-4. **Fresh screenshot.** The newest frame of the active display is scaled and encoded as JPEG in about 10 ms. OpenAI requests start at the pixel count of a 1067×600 image and may request clear detail up to 1920×1080; DeepSeek receives the largest size it does not downscale (1722×966 for 16:9).
+4. **Fresh screenshot and element table.** The newest frame of the active display is scaled and encoded as JPEG in about 10 ms. OpenAI requests start at the pixel count of a 1067×600 image and may request clear detail up to 1920×1080; DeepSeek receives the largest size it does not downscale (1722×966 for 16:9). A bounded, privacy-trimmed UI Automation snapshot of the same foreground app is added as a numbered table; if UI Automation is unavailable, the screenshot request still proceeds without it.
 5. **Streaming execution.** Tool arguments are parsed as they arrive. Each completed step can run while the model is still writing the rest of the answer.
-6. **Checks before every input.** A step is refused if the foreground window changed, the display changed, the target area no longer matches the screenshot, an annotation covers the target, or the user is holding a modifier key. The reason and a fresh screenshot go back to the model.
+6. **Checks before every input.** A step is refused if the foreground window changed, the display changed, the target area no longer matches the screenshot, an element target no longer matches the element table (role, name, or frame; `stale_target`), an annotation covers the target, or the user is holding a modifier key. The reason and a fresh screenshot go back to the model.
 7. **Settle and continue.** After an action, Auralis waits for a visible change, then waits for the screen to remain quiet for `quiet_ms`, capped at `max_settle_ms`, before asking again. Repeated foreground instability is debounced and backed off, and stale screen-wait events cannot revive an earlier task.
 8. **End.** A successful shortcut ends locally; ordinary tasks end when the model calls `done`, `reply`, or `wait`.
 
@@ -336,9 +338,11 @@ Input goes through one function, `act`, containing a list of steps:
 
 A single function with a list lets the model return a whole sequence instead of one step per response. On the simulated keypad, nine clicks took 2.6 seconds in one answer and 10.9 seconds one by one.
 
-Available input steps: `click`, `double_click`, `right_click`, `move`, `drag`, `hold`, `release`, `scroll`, `type_text`, `hotkey`, `open_app`, `pause`, `wait`, `task`, `take_note`. Annotation functions: `draw`, `label`, `edit_text`, `move_mark`, `restyle`, `erase`. Screen functions: `look_closer`, `look_back`, `switch_display`. Flow functions: `ask_confirm`, `reply`, `wait`, `done`.
+Available input steps: `click`, `double_click`, `right_click`, `move`, `drag`, `hold`, `release`, `scroll`, `type_text`, `hotkey`, `open_app`, `click_element`, `focus_element`, `type_element`, `pause`, `wait`, `task`, `take_note`. Annotation functions: `draw`, `label`, `edit_text`, `move_mark`, `restyle`, `erase`. Screen functions: `look_closer`, `look_back`, `switch_display`. Flow functions: `ask_confirm`, `reply`, `wait`, `done`.
 
 Coordinates refer to pixels in the screenshot sent with that request, then map through display scaling and orientation to physical pixels and the virtual desktop. Displays may have different resolutions, scaling, orientations, or negative origins and can be connected or removed while Auralis runs.
+
+The element-table steps are `click_element` and `focus_element` with an element `id`, and `type_element` with an element `id` plus `text`. `#N` is valid only for the screenshot and table in that model request. Before any input, Auralis re-reads the same foreground app and matches the element's role, identifying text, automation id, and rectangle; a changed or missing target is refused as stale. A click on an element without a UIA pattern may use the center of the re-verified rectangle. `type_element` refuses password fields. Coordinate steps keep the screenshot-drift check and remain available everywhere.
 
 ### Providers
 
@@ -378,6 +382,7 @@ The defaults deliberately trade throughput against cost and responsiveness:
 - Without `--execute`, Auralis sends no mouse or keyboard input.
 - `Esc Esc`, the on-screen stop button, and `Ctrl+C` stop immediately and release held keys. Your click, scroll, or key press pauses a task; moving the pointer does not.
 - `ask_first = true` instructs the model to call `ask_confirm` before sending, deleting, or paying. This is a prompt-level control, not a hard technical boundary.
+- UI Automation reads are limited to the target process of the foreground window and are read-only. Password fields are listed as `secure` with a frame only; their names, values, dialog text, and subtrees are never read or listed. `type_element` refuses secure fields unconditionally. Element actions re-locate the target before every input and refuse stale targets instead of acting on a guess.
 - Prompt injection remains possible even though screen text is declared as content rather than instructions. Do not run unattended on untrusted pages.
 - Run Auralis as administrator only when needed. Even then, UAC dialogs and the lock screen cannot be automated.
 
@@ -388,6 +393,7 @@ Auralis has no project-operated server and no telemetry. Data travels directly f
 - **Live:** microphone audio, plus screen video when `watch = true`, stream to OpenAI for the duration of the session.
 - **Push-to-talk:** audio recorded while the key is held goes to the transcription service.
 - **Each step:** a screenshot of one display and the conversation text go to the selected model. OpenAI requests use `store: false`, but the provider's own retention rules still apply.
+- **Element table:** read-only UI Automation data of the bound target's own windows is sent to the model next to the screenshot. Password fields carry no name or value, and nothing under a password field is listed.
 - **Always-on voice:** each detected utterance goes to DeepSeek ASR; recognized text is sent to the local Auralis process. The listener logs lengths, while the agent log may include recognized text.
 
 Earlier screenshots stay in memory. Screenshots are never written to disk. Local run logs contain lengths rather than speech content by default unless `[log] text = true` is enabled.
@@ -429,4 +435,4 @@ Ship `THIRD-PARTY-LICENSES.txt` with the release. Rust embeds dependency source 
 
 ## License
 
-[MIT](LICENSE). Auralis is not affiliated with or endorsed by OpenAI or DeepSeek. Product names belong to their respective owners.
+[MIT](LICENSE). The UI Automation adaptation in `src/uia.rs` and `src/uia_win.rs` draws from [Freefall](https://github.com/walidboulanouar/freefall) under the MIT License; the upstream copyright and permission notice are retained in [docs/UIA-SAFETY.zh-CN.md](docs/UIA-SAFETY.zh-CN.md). Auralis is not affiliated with or endorsed by OpenAI or DeepSeek. Product names belong to their respective owners.

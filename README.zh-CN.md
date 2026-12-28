@@ -14,9 +14,10 @@
   <a href="#许可证">许可证</a>
 </p>
 
-**Auralis 把自然语言变成克制、可验证的桌面操作。** 你说出想做的事，视觉模型读取当前屏幕，操作鼠标键盘，或直接在桌面上绘制标注。它用 Rust 写成，交付为单个 Windows 可执行文件；不装浏览器插件，也不依赖无障碍接口，模型看到截图并返回坐标。
+**Auralis 把自然语言变成克制、可验证的桌面操作。** 你说出想做的事，视觉模型读取当前屏幕，操作鼠标键盘，或直接在桌面上绘制标注。它用 Rust 写成，交付为单个 Windows 可执行文件，也不装浏览器插件；模型看到截图，同时拿到一张只读的 UI Automation 元素表，把目标程序的控件列为稳定的语义目标。
 
 - **看得见，也做得准。** OpenAI 或 DeepSeek 模型把当前显示器转换为点击、输入、滚动、拖拽与启动应用等动作。
+- **按名称定位，而非猜测像素。** 模型可以按元素表中的编号（`#N`）引用控件；截图仍是理解布局与状态的视觉兜底。
 - **以自己的节奏开口。** 支持 Live 持续会话、按住说话、终端输入，以及完全基于 DeepSeek 的持续语音实操工作流。
 - **确定的指令不必等模型。** 常见的标签页、浏览历史、撤销重做、缩放与白名单应用命令，直接经过同一套安全执行器完成。
 - **始终由你掌控。** Auralis 使用自己的指针，只在点击的瞬间借用系统指针；你的点击、滚轮或按键都会让它暂停。
@@ -300,6 +301,7 @@ flowchart LR
 | **动作** | [action.rs](src/action.rs)、[prompts.rs](src/prompts.rs) | 工具 schema、增量 JSON 解析、提示词文件 |
 | **语音** | [listener.rs](src/listener.rs)、[live_rtc.rs](src/live_rtc.rs)、[transcriber.rs](src/transcriber.rs)、[audio.rs](src/audio.rs) | Live 媒体流、WebRTC 上的 H.264/Opus、转写、麦克风采集 |
 | **屏幕** | [capture.rs](src/capture.rs)、[frame.rs](src/frame.rs)、[displays.rs](src/displays.rs) | 截屏、画面变化与停稳判断、坐标换算、多显示器 |
+| **无障碍元素** | [uia.rs](src/uia.rs)、[uia_win.rs](src/uia_win.rs) | 前台窗口 UI Automation 快照、隐私裁剪、编号元素表、过期目标复验 |
 | **执行** | [executor.rs](src/executor.rs)、[input.rs](src/input.rs)、[pointer_lease.rs](src/pointer_lease.rs)、[overlay.rs](src/overlay.rs) | 指针路径、执行前检查、`SendInput`、系统指针借用、叠加层 |
 | **标注** | [annotate.rs](src/annotate.rs)、[annotate_window.rs](src/annotate_window.rs)、[track.rs](src/track.rs) | 桌面标注、内容移动跟踪、Direct2D 绘制 |
 | **身份** | [auth.rs](src/auth.rs)、[key.rs](src/key.rs)、[chatgpt.rs](src/chatgpt.rs)、[wincrypt.rs](src/wincrypt.rs) | API key、ChatGPT OAuth/PKCE、DPAPI |
@@ -310,9 +312,9 @@ flowchart LR
 1. **语音。** Live 流式返回转写，并为每段新内容给出两个概率：是否在对 Auralis 说话、现在能否执行。可执行概率达到 `act_gate` 时立即发送带截图的请求；有新内容时还会按 `ask_every_ms` 定期请求。按住说话在松开按键后转写整段语音；DeepSeek 持续监听则把本地分好的语音经标准输入送入智能体。
 2. **精确快捷指令。** 启用 `[model] instant = true` 时，命中固定快捷表的整句会变成一次正常的执行器步骤，不启动模型请求；其余句子继续走下面的模型路径。
 3. **并行请求。** 启用 `quick = true` 时，纯文字请求与带截图请求并行；文字请求只能打开程序、清除标注或等待。先产出有效首个动作的一方生效。
-4. **新鲜截图。** 取当前显示器最新画面，缩放并编码为 JPEG，约 10 ms。OpenAI 请求初始像素量相当于 1067×600，模型可按需请求最高 1920×1080 的清晰图；DeepSeek 获得其不再缩小的最大尺寸（16:9 为 1722×966）。
+4. **新鲜截图与元素表。** 取当前显示器最新画面，缩放并编码为 JPEG，约 10 ms。OpenAI 请求初始像素量相当于 1067×600，模型可按需请求最高 1920×1080 的清晰图；DeepSeek 获得其不再缩小的最大尺寸（16:9 为 1722×966）。同时为同一前台程序读取一张有数量上限并完成隐私裁剪的 UI Automation 元素表；若 UI Automation 不可用，截图请求仍会正常继续。
 5. **流式执行。** 工具参数随回复到达而增量解析。一个步骤的 JSON 完整后即可执行，模型同时可能还在输出后续步骤。
-6. **每次输入前检查。** 前台窗口变化、显示器变化、目标区域与截图不一致、目标被标注遮挡，或用户按住修饰键时，该步骤会被拒绝；拒绝原因与最新截图会返回模型。
+6. **每次输入前检查。** 前台窗口变化、显示器变化、目标区域与截图不一致、元素目标与元素表不符（role、名称或坐标框；`stale_target`）、目标被标注遮挡，或用户按住修饰键时，该步骤会被拒绝；拒绝原因与最新截图会返回模型。
 7. **停稳后继续。** 动作之后先等待画面出现变化，再等待画面静止 `quiet_ms`，最长 `max_settle_ms`，随后再次请求。连续前台切换会经过防抖与指数退避，已过期的等待事件无法重新激活旧任务。
 8. **结束。** 快捷指令执行成功后本地结束；普通任务由模型调用 `done`、`reply` 或 `wait` 结束。
 
@@ -336,9 +338,11 @@ flowchart LR
 
 用一个带列表的函数，而不是每个动作一个函数，可以让模型一次返回完整步骤序列。在模拟数字键盘上，九次点击放在一次回答里耗时 2.6 秒，逐次回答耗时 10.9 秒。
 
-输入步骤包括：`click`、`double_click`、`right_click`、`move`、`drag`、`hold`、`release`、`scroll`、`type_text`、`hotkey`、`open_app`、`pause`、`wait`、`task`、`take_note`。标注函数包括：`draw`、`label`、`edit_text`、`move_mark`、`restyle`、`erase`。屏幕函数包括：`look_closer`、`look_back`、`switch_display`。流程函数包括：`ask_confirm`、`reply`、`wait`、`done`。
+输入步骤包括：`click`、`double_click`、`right_click`、`move`、`drag`、`hold`、`release`、`scroll`、`type_text`、`hotkey`、`open_app`、`click_element`、`focus_element`、`type_element`、`pause`、`wait`、`task`、`take_note`。标注函数包括：`draw`、`label`、`edit_text`、`move_mark`、`restyle`、`erase`。屏幕函数包括：`look_closer`、`look_back`、`switch_display`。流程函数包括：`ask_confirm`、`reply`、`wait`、`done`。
 
 坐标属于该请求中截图的像素，再依次换算到显示器物理像素和虚拟桌面。各显示器的分辨率、缩放、方向和原点可以不同，运行中也可插拔。
+
+元素表动作是 `click_element`、`focus_element`（参数为元素 `id`）和 `type_element`（参数为元素 `id` 与 `text`）。`#N` 仅在生成该元素表的同一次截图请求内有效。发送输入前，Auralis 会重新读取同一前台程序，并核对元素的 role、可识别文本、automation id 与坐标框；目标发生变化或消失时，该步骤会以过期目标为由拒绝。没有 UIA pattern 的点击可使用复验后坐标框的中心执行，`type_element` 则无条件拒绝密码字段。坐标步骤保留截图漂移检查，继续可用。
 
 ### 服务商
 
@@ -378,6 +382,7 @@ flowchart LR
 - 不加 `--execute` 时不会发送任何鼠标或键盘输入。
 - 连按两次 `Esc`、点击屏幕顶部停止按钮或按 `Ctrl+C` 会立即停止并释放所有按住键。你的点击、滚轮或按键会暂停任务；单纯移动指针不会。
 - `ask_first = true` 会要求模型在发送、删除、付款前调用 `ask_confirm`。这是提示词约束，不是技术层面的硬性边界。
+- UI Automation 读取只针对前台窗口所属的目标进程，且完全只读。密码字段仅以 `secure` 角色和坐标框列出；其名称、值、对话框文本与子树都不会被读取或列入元素表。`type_element` 无条件拒绝密码字段。元素动作在每次输入前重新定位目标，目标过期即拒绝，而不是凭猜测执行。
 - 虽然提示词会声明屏幕文字只是内容而非指令，提示词注入仍可能发生。不要在不可信页面上无人值守运行。
 - 仅在需要时以管理员身份运行。即使提权，UAC 弹窗与锁屏界面也无法被自动操作。
 
@@ -388,6 +393,7 @@ Auralis 没有项目自有服务器，也没有遥测。数据从你的电脑直
 - **Live：** 会话期间持续把麦克风音频发送给 OpenAI；`watch = true` 时还包括屏幕视频。
 - **按住说话：** 按住期间录制的音频发送给转写服务。
 - **每一步：** 一块显示器的截图与对话文字发送给所选模型。发给 OpenAI 的请求使用 `store: false`，但服务商自身的数据保留规则仍然适用。
+- **元素表：** 绑定目标自身窗口的只读 UI Automation 数据与截图一起发送给模型。密码字段不带名称或值，密码字段子树不列任何内容。
 - **持续监听：** 每段检测到的语音发送给 DeepSeek ASR，识别文字送入本地 Auralis 进程。监听日志记录文字长度，智能体日志可能记录识别文本。
 
 历史截图只保存在内存中，不会写入磁盘。本地运行日志默认只记录长度而非语音内容；仅当 `[log] text = true` 时记录文本。
@@ -429,4 +435,4 @@ python tools\third_party.py THIRD-PARTY-LICENSES.txt
 
 ## 许可证
 
-[MIT](LICENSE)。Auralis 与 OpenAI、DeepSeek 没有关联，也未获其认可；相关产品名称归各自所有者。
+[MIT](LICENSE)。`src/uia.rs` 与 `src/uia_win.rs` 中的 UI Automation 适配工作借鉴了采用 MIT 许可证的 [Freefall](https://github.com/walidboulanouar/freefall)；上游版权与许可声明保留在 [docs/UIA-SAFETY.zh-CN.md](docs/UIA-SAFETY.zh-CN.md)。Auralis 与 OpenAI、DeepSeek 没有关联，也未获其认可；相关产品名称归各自所有者。

@@ -33,6 +33,8 @@ mod prompts;
 mod sim;
 mod track;
 mod transcriber;
+mod uia;
+mod uia_win;
 mod ui;
 mod vision;
 mod wincrypt;
