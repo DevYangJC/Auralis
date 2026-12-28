@@ -11,6 +11,8 @@ fn held(name: &str, transcriber: Option<Transcriber>) -> Rig {
     let mut r = rig(name);
     r.a.hearing = Hearing::Held(transcriber.map(Arc::new));
     r.a.task = Task::new(1, true);
+    // These tests exercise the model path; instant commands have their own deterministic-path coverage.
+    r.a.cfg.model.instant = false;
     r
 }
 

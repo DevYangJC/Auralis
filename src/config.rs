@@ -34,7 +34,7 @@ pub enum Speed {
 section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), talk: String = "f8".into() });
 section!(Audio { microphone: String = String::new() });
 section!(Mouse { size: u32 = 20, rest_s: f64 = 4.0, speed: Speed = Speed::Balanced, still_ms: u64 = 50, patience_ms: u64 = 2000 });
-section!(Model { provider: String = OPENAI.into(), session: bool = true, quick: bool = true, max_parallel: usize = 3, hedge_ms: u64 = 2500 });
+section!(Model { provider: String = OPENAI.into(), session: bool = true, quick: bool = true, instant: bool = true, max_parallel: usize = 3, hedge_ms: u64 = 2500 });
 
 // USD per 1M tokens of a model the program does not know; all 0: its own table counts.
 section!(Price { input: f64 = 0.0, cached: f64 = 0.0, written: f64 = 0.0, output: f64 = 0.0 });
@@ -447,6 +447,12 @@ mod tests {
         let c = read("[provider.openai]\nurl = \"https://proxy/v1\"").unwrap();
         assert_eq!((c.duplex().unwrap().url.as_str(), c.transcriber().unwrap().url.as_str()), ("https://proxy/v1", "https://proxy/v1"));
         assert!(read("[provider.openai]\nlive = \"\"").unwrap().duplex().is_none());
+    }
+
+    #[test]
+    fn instant_commands_can_be_switched_off() {
+        assert!(read("[model]\nprovider = \"deepseek\"").unwrap().model.instant);
+        assert!(!read("[model]\nprovider = \"deepseek\"\ninstant = false").unwrap().model.instant);
     }
 
     #[test]

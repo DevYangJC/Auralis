@@ -18,6 +18,7 @@
 
 - **See and act.** OpenAI or DeepSeek models turn the current display into click, type, scroll, drag, and launch actions.
 - **Hear in your own rhythm.** Use an always-on Live session, hold-to-talk transcription, terminal input, or an always-on DeepSeek voice workflow for purely spoken control.
+- **Skip the model for exact commands.** Common tab, history, edit, zoom, and allowlisted app commands run directly through the same checked executor.
 - **Stay in command.** Auralis has its own pointer and borrows the system pointer only for the instant of a click. Your click, wheel movement, or key press pauses automation.
 - **Rehearse first.** Without `--execute`, every action is printed and demonstrated without touching the desktop.
 
@@ -169,6 +170,7 @@ On first run, Auralis creates a commented `settings.toml`. The complete defaults
 | Key | What it controls |
 |---|---|
 | `[model] provider` | `openai`, `deepseek`, or a custom `[provider.<name>]` |
+| `[model] instant` | Run exact whole-sentence shortcuts locally; set `false` to send everything through the model |
 | `[provider.*] model`, `effort`, `tier` | Model ID, reasoning effort, and service tier |
 | `[provider.*] live` | `""` disables Live and uses push-to-talk |
 | `[audio] microphone` | Part of the device name; empty selects the Windows default. `auralis mic` measures every device |
@@ -177,6 +179,38 @@ On first run, Auralis creates a commented `settings.toml`. The complete defaults
 | `[log] keep_days`, `max_total_mb` | Local log retention, by default 14 days and 200 MB |
 
 Prompts and tool descriptions are ordinary files under `prompts\<provider>\`. `auralis prompt` prints what will be sent; `auralis restore` moves edited files to `backup-<time>\` and restores the defaults.
+
+### Instant commands
+
+For whole sentences from push-to-talk, terminal input, and the always-on listener, Auralis checks a fixed shortcut table after the existing confirmation, stop, and finish handling and before `quick` or vision requests.
+
+| Exact command | Execution |
+|---|---|
+| 下一标签页 / 下一个标签页 / next tab | `Ctrl+Tab` |
+| 上一标签页 / 上一个标签页 / previous tab / prev tab | `Ctrl+Shift+Tab` |
+| 新标签页 / 新建标签页 / 打开新标签页 / new tab / open new tab / open a new tab | `Ctrl+T` |
+| 刷新 / 刷新页面 / 重新加载 / 重新加载页面 / reload / reload page / refresh / refresh page | `Ctrl+R` |
+| 撤销 / undo · 重做 / redo | `Ctrl+Z` · `Ctrl+Y` |
+| 页面查找 / 页内查找 / 查找页面 / 在当前页面查找 / page find / find on page / find in page | `Ctrl+F` |
+| 放大 / 放大页面 / 放大网页 / zoom in · 缩小 / 缩小页面 / 缩小网页 / zoom out · 重置缩放 / 恢复缩放 / 实际大小 / reset zoom / zoom reset / actual size | `Ctrl+=`, `Ctrl+-`, `Ctrl+0` |
+| 上一页 / 后退一页 / previous page / page back · 下一页 / 前进一页 / next page / page forward | `Alt+Left`, `Alt+Right` |
+
+The fixed application allowlist uses these exact phrases:
+
+| Application | Exact phrases |
+|---|---|
+| Notepad | 打开记事本 / 启动记事本 / open notepad / launch notepad |
+| Calculator | 打开计算器 / 启动计算器 / open calculator / launch calculator |
+| File Explorer | 打开文件资源管理器 / 启动文件资源管理器 / 打开资源管理器 / open file explorer / open explorer |
+| Paint | 打开画图 / 打开画图工具 / 启动画图 / open paint / launch paint |
+| Microsoft Edge | 打开Edge / 打开微软浏览器 / open edge / open microsoft edge |
+| Google Chrome | 打开Chrome / 打开谷歌浏览器 / open chrome / open google chrome |
+
+Generic requests such as `打开浏览器`, unlisted applications, extra clauses, internal punctuation, and ambiguous words stay with the model.
+
+Normalisation is deliberately narrow: repeated and surrounding whitespace is collapsed, ASCII case is ignored, and sentence-ending punctuation (`。 . ! ！ ? ？ …`) is removed. There is no fuzzy matching. A fresh frame and the current foreground are snapshotted into the normal `Flight`/`Acting` row and sent as `Job::Do`, so foreground, display, elevation, generation, and generation-cancellation checks still apply. On success the command ends locally without starting `quick`, vision, or hedge requests. A refusal, stale check, or execution failure returns to the normal model path once; foreground rejection also keeps the existing backoff.
+
+Each attempt writes `instant` and `instant_done` JSONL events with a stable rule ID, elapsed milliseconds, `images: 0`, and the result. Shortcut wording and action arguments are redacted even when general `[log] text = true` logging is enabled. Set `[model] instant = false` to restore the previous model-only path.
 
 ### How early it acts
 
@@ -259,12 +293,13 @@ All orchestration lives in one event loop in [agent.rs](src/agent.rs). Capture, 
 ### Life of a request
 
 1. **Speech.** Live streams a transcript plus two probabilities for each new fragment: whether it is addressed to Auralis and whether a step can be taken now. A screenshot request starts when actionability reaches `act_gate`, and at each `ask_every_ms` interval while new words arrive. Push-to-talk transcribes a complete utterance when the key is released; the DeepSeek always-on workflow feeds completed utterances through standard input.
-2. **Parallel reasoning.** When `quick = true`, a text-only request that may open apps, clear annotations, or wait runs beside the screenshot request. Whichever produces the first valid action wins.
-3. **Fresh screenshot.** The newest frame of the active display is scaled and encoded as JPEG in about 10 ms. OpenAI requests start at the pixel count of a 1067×600 image and may request clear detail up to 1920×1080; DeepSeek receives the largest size it does not downscale (1722×966 for 16:9).
-4. **Streaming execution.** Tool arguments are parsed as they arrive. Each completed step can run while the model is still writing the rest of the answer.
-5. **Checks before every input.** A step is refused if the foreground window changed, the display changed, the target area no longer matches the screenshot, an annotation covers the target, or the user is holding a modifier key. The reason and a fresh screenshot go back to the model.
-6. **Settle and continue.** After an action, Auralis waits for a visible change, then waits for the screen to remain quiet for `quiet_ms`, capped at `max_settle_ms`, before asking again. Repeated foreground instability is debounced and backed off, and stale screen-wait events cannot revive an earlier task.
-7. **End.** The model calls `done`, `reply`, or `wait`; Auralis does not independently assume that a task is complete.
+2. **Exact shortcuts.** With `[model] instant = true`, a whole sentence that matches the fixed command table becomes one normal executor step without starting a model request. Everything else continues to the model path below.
+3. **Parallel reasoning.** When `quick = true`, a text-only request that may open apps, clear annotations, or wait runs beside the screenshot request. Whichever produces the first valid action wins.
+4. **Fresh screenshot.** The newest frame of the active display is scaled and encoded as JPEG in about 10 ms. OpenAI requests start at the pixel count of a 1067×600 image and may request clear detail up to 1920×1080; DeepSeek receives the largest size it does not downscale (1722×966 for 16:9).
+5. **Streaming execution.** Tool arguments are parsed as they arrive. Each completed step can run while the model is still writing the rest of the answer.
+6. **Checks before every input.** A step is refused if the foreground window changed, the display changed, the target area no longer matches the screenshot, an annotation covers the target, or the user is holding a modifier key. The reason and a fresh screenshot go back to the model.
+7. **Settle and continue.** After an action, Auralis waits for a visible change, then waits for the screen to remain quiet for `quiet_ms`, capped at `max_settle_ms`, before asking again. Repeated foreground instability is debounced and backed off, and stale screen-wait events cannot revive an earlier task.
+8. **End.** A successful shortcut ends locally; ordinary tasks end when the model calls `done`, `reply`, or `wait`.
 
 ### Action model
 

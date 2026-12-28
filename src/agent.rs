@@ -8,6 +8,7 @@ use crate::vision::{Ask, Vision, Link, ModelEv, Place as From};
 use crate::frame::{FULL, Frame, FrameStore, Rect, Settle};
 use crate::displays::{self, View};
 use crate::input_hook::{GuardEv, Touch};
+use crate::instant;
 use crate::executor::{ANY_WINDOW, Basis, Job, Kind, Next, OTHER_WINDOW, OUT_OF_REACH, Outcome, TARGET_CHANGED};
 use crate::annotate::{self, Cmd, Effect, How, Ink, Look, P, Place, Seen, Shape, Stay};
 use crate::ledger::{Hold, Ledger};
@@ -453,6 +454,16 @@ struct Past {
     ending: &'static str,
 }
 
+#[derive(Clone, Copy)]
+struct InstantRun {
+    rule: &'static str,
+    label: &'static str,
+    started: Instant,
+    /// The task and transcript position this command was matched against.
+    task: u64,
+    heard: usize,
+}
+
 struct Flight {
     t0: Instant,
     why: &'static str,
@@ -464,6 +475,8 @@ struct Flight {
     won: bool,
     /// Asked without a screenshot; may only open an app.
     quick: bool,
+    /// A deterministic shortcut that will never produce a model event.
+    instant: Option<InstantRun>,
     /// Some output arrived.
     got: bool,
     /// Its step was carried out; only more of them and the usage report are still to come.
@@ -556,6 +569,8 @@ struct Acting {
     pressed: Vec<(i32, i32)>,
     /// It is carried out even where its targets have changed since.
     insist: bool,
+    /// This row is one exact shortcut. It ends locally on success and falls back to the model once when rejected.
+    instant: Option<InstantRun>,
 }
 
 struct Queued {
@@ -1825,6 +1840,92 @@ impl Agent {
         self.launch(id, "quick", Ask::quick(text, marks), hold, basis, known);
     }
 
+    /// Try one exact, low-risk command without starting a model request. It still claims a `Flight`, creates the normal `Acting` row,
+    /// and sends `Job::Do`, so the executor performs the same foreground, display, permission, and generation checks as any other step.
+    fn try_instant(&mut self, words: &str) -> bool {
+        if !self.cfg.model.instant {
+            return false;
+        }
+        let Some(plan) = instant::parse(words) else { return false };
+        if self.session.is_none()
+            || self.paused.is_some()
+            || self.confirm.is_some()
+            || self.acting.is_some()
+            || self.marking.is_some()
+            || self.held.is_some()
+            || !self.flights.is_empty()
+        {
+            return false;
+        }
+        let now = Instant::now();
+        let Some(frame) = self.picture() else { return false };
+        let foreground = self.observe_foreground(now);
+        if !self.front.can_ask(now) {
+            return false;
+        }
+        let seen = self.ink.watch.rev();
+        let id = self.next_id();
+        let heard = self.task.heard.len();
+        let run = InstantRun { rule: plan.rule, label: plan.label, started: now, task: self.task.id, heard };
+        let basis = Basis { frame: frame.clone(), foreground, marks: seen, insist: false };
+        let known = Known {
+            task: self.task.id,
+            heard,
+            steps: self.task.steps.len(),
+            frame,
+            sharp: true,
+            page: self.pages.newest(),
+            back: false,
+            think: false,
+        };
+        self.flights.insert(
+            id,
+            Flight {
+                t0: now,
+                why: "instant",
+                basis,
+                abort: None,
+                known,
+                won: false,
+                quick: true,
+                instant: Some(run),
+                got: true,
+                used: false,
+                hedged: true,
+                think: false,
+                waits: None,
+                alive: now,
+                heard_of: now,
+                misread: false,
+                first: None,
+            },
+        );
+        if !self.claim(id) {
+            self.flights.remove(&id);
+            return false;
+        }
+        // This row has exactly one step. A newer sentence still arrives through `task.heard`, which is checked before finishing locally.
+        if let Some(a) = &mut self.acting {
+            a.closed = true;
+        }
+        self.front.launched();
+        self.screen_wait_seq = self.screen_wait_seq.wrapping_add(1);
+        (self.look, self.before_click, self.task.again) = (None, None, None);
+        (self.task.unseen, self.task.waiting, self.task.step) = (None, None, false);
+        (self.task.screen_waits, self.task.glanced, self.task.resting) = (0, false, false);
+        (self.dirty, self.put_off, self.held) = (false, None, None);
+        self.task.begun.get_or_insert((now, self.ledger.model()));
+        self.task.led_to(heard, false);
+        self.log.ev("instant", json!({"id": id, "rule": run.rule, "ms": 0, "images": 0, "result": "dispatched"}));
+        self.begin(plan.action, String::new(), false);
+        if let Some(step) = self.task.steps.last_mut() {
+            step.label = run.label.into();
+        }
+        // There is no model stream to remove this synthetic flight at `End`; `Acting` now owns the shortcut metadata.
+        self.flights.remove(&id);
+        true
+    }
+
     fn launch(&mut self, id: u64, why: &'static str, ask: Ask, hold: Hold, basis: Basis, known: Known) {
         let (quick, think, lined) = (ask.frame.is_none(), ask.think, ask.link.is_some());
         if !quick {
@@ -1834,7 +1935,7 @@ impl Agent {
         let (vision, tx) = (self.vision.clone(), self.tx.clone());
         let h = tokio::spawn(async move { vision.ask(ask, hold, |size, e| drop(tx.send(Ev::Model(id, size, e)))).await });
         let abort = (!lined).then(|| h.abort_handle());
-        self.flights.insert(id, Flight { t0: Instant::now(), why, basis, abort, known, won: false, quick, got: false, used: false, hedged: false, think, waits: None, alive: Instant::now(), heard_of: Instant::now(), misread: false, first: None });
+        self.flights.insert(id, Flight { t0: Instant::now(), why, basis, abort, known, won: false, quick, instant: None, got: false, used: false, hedged: false, think, waits: None, alive: Instant::now(), heard_of: Instant::now(), misread: false, first: None });
     }
 
     fn foreground(&self) -> u64 {
@@ -1859,14 +1960,14 @@ impl Agent {
         }
         let Some(f) = self.flights.get_mut(&id).filter(|f| !f.used) else { return false };
         f.won = true;
-        let basis = f.basis.clone();
+        let (basis, instant) = (f.basis.clone(), f.instant);
         self.flights.retain(|&k, _| k == id);
         self.halted = false;
         // whatever is given up is given up with a new number, so what is held down for the next answer stays down
         let generation = self.generation.load(Ordering::Relaxed);
         self.dirty = false;
         let (seen, front) = (basis.clone(), basis.foreground);
-        self.acting = Some(Acting { flight: id, generation, basis, running: None, seen, front, queue: VecDeque::new(), closed: false, idle: None, pressed: vec![], insist: false });
+        self.acting = Some(Acting { flight: id, generation, basis, running: None, seen, front, queue: VecDeque::new(), closed: false, idle: None, pressed: vec![], insist: false, instant });
         true
     }
 
@@ -2622,7 +2723,13 @@ impl Agent {
             Kind::Failed((why, _)) => format!("failed: {why}"),
         };
         st.unmoved = o.kind == Kind::Done { changed: false } && ["click(", "double_click(", "right_click("].iter().any(|k| st.text.starts_with(k));
-        let shown = if st.private { self.log.private_step(&st.text) } else { json!(st.text) };
+        let shown = if let Some(run) = a.instant {
+            json!({"name": st.text.split('(').next().unwrap_or(""), "rule": run.rule})
+        } else if st.private {
+            self.log.private_step(&st.text)
+        } else {
+            json!(st.text)
+        };
         let since = |t: Instant| t.saturating_duration_since(self.task.last_heard).as_millis() as u64;
         // a step that waited for the full time: where did the screen keep moving?
         let busy = (o.acted.elapsed().as_millis() as u64 + 100 >= self.cfg.screen.max_settle_ms)
@@ -2662,6 +2769,9 @@ impl Agent {
             say!("  以管理员身份运行本程序才能操作此窗口");
         }
         self.task.touched = Instant::now();
+        if let Some(run) = a.instant {
+            return self.finish_instant(a.flight, run, o, going);
+        }
         match o.kind {
             Kind::Done { .. } => {
                 (self.task.screen_waits, self.task.glanced) = (0, false);
@@ -2677,6 +2787,39 @@ impl Agent {
                 self.drop_flights(|_| true);
                 self.after_step(if matches!(k, Kind::Stale(_) | Kind::Covered(_)) { "stale" } else { "not done" });
             }
+        }
+    }
+
+    /// Close a deterministic shortcut. Only a completed, uninterrupted step finishes locally; a rejection or failure hands the turn to the
+    /// model once. A newer utterance is never swallowed by an older shortcut.
+    fn finish_instant(&mut self, flight: u64, run: InstantRun, o: Outcome, going: bool) {
+        let now = Instant::now();
+        let current = self.task.id == run.task && self.task.heard.len() == run.heard;
+        let done = matches!(o.kind, Kind::Done { .. }) && going;
+        let (result, fallback) = match &o.kind {
+            Kind::Done { .. } if done && current => ("done", false),
+            Kind::Done { .. } if current => ("interrupted", false),
+            Kind::Done { .. } => ("superseded", true),
+            Kind::Stale(_) => ("stale", true),
+            Kind::Covered(_) => ("covered", true),
+            Kind::Failed(_) => ("failed", true),
+            Kind::Aborted { .. } => ("aborted", !current),
+        };
+        self.drop_flights(|_| true);
+        if done {
+            self.front.recovered();
+        } else if o.kind == Kind::Stale(OTHER_WINDOW) {
+            self.front.retreat(now);
+        }
+        self.log.ev("instant_done", json!({"id": flight, "rule": run.rule, "ms": run.started.elapsed().as_millis() as u64, "images": 0, "result": result}));
+        if done && current {
+            self.dirty = false;
+            self.put_off = None;
+            return self.finish();
+        }
+        if fallback {
+            self.put_off = None;
+            self.ask("speech");
         }
     }
 
@@ -2727,8 +2870,12 @@ impl Agent {
     }
 
     fn drop_work(&mut self) {
+        let instant = self.acting.as_ref().and_then(|a| a.instant.map(|run| (a.flight, run)));
         self.interrupt();
         self.acting = None;
+        if let Some((flight, run)) = instant {
+            self.log.ev("instant_done", json!({"id": flight, "rule": run.rule, "ms": run.started.elapsed().as_millis() as u64, "images": 0, "result": "cancelled"}));
+        }
         self.take_question();
         self.paused = None;
         self.before_click = None;

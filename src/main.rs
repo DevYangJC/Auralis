@@ -18,6 +18,7 @@ mod frame;
 mod frame_history;
 mod input;
 mod input_hook;
+mod instant;
 mod key;
 mod keys;
 mod ledger;

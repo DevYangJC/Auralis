@@ -30,9 +30,21 @@ fn two_screens() -> Vec<crate::displays::Display> {
 }
 
 fn rig(name: &str) -> Rig {
+    rig_with_log(name, true)
+}
+
+/// A whole-sentence input rig for the continuous-listener and push-to-talk path.
+fn whole_rig(name: &str, log_text: bool) -> Rig {
+    let mut r = rig_with_log(name, log_text);
+    r.a.hearing = Hearing::Held(None);
+    r.a.task = Task::new(r.a.task.id, true);
+    r
+}
+
+fn rig_with_log(name: &str, log_text: bool) -> Rig {
     let dir = std::env::temp_dir().join(format!("auralis-agent-{name}-{}", std::process::id()));
     let cfg = Config::default();
-    let log = Log::open(&dir, true).unwrap();
+    let log = Log::open(&dir, log_text).unwrap();
     let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget { daily_usd: 1.0, total_usd: 0.0 }, Default::default()).unwrap();
     let key = Key::fake("test");
     let vision = Vision { http: crate::vision::client().unwrap(), auth: Auth::Key(key.clone()), provider: cfg.provider.clone(), quality: 85, prompts: Default::default(), case: Case { screens: true, ask_first: true, ..Case::default() }, line: None };
@@ -56,6 +68,10 @@ fn rig(name: &str) -> Rig {
 }
 
 impl Rig {
+    fn enter(&mut self, words: &str) {
+        self.a.on(Ev::Typed(crate::console_input::Typed::Line(words.into())));
+    }
+
     fn hear(&mut self, text: &str, addressed: f64, actionable: f64) {
         self.a.on_heard(text, 0);
         self.a.on_decision(addressed, actionable);
@@ -2786,4 +2802,176 @@ async fn a_stale_action_during_foreground_churn_waits_then_retries_once() {
     assert_ne!(current, id);
     assert_eq!(r.a.flights[&current].basis.foreground, 40);
     assert_eq!(looking(&r), 1, "the settled window gets exactly one retry");
+}
+
+fn events_in(log: &str) -> Vec<Value> {
+    log.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+#[tokio::test]
+async fn instant_commands_use_the_shared_executor_and_finish_locally() {
+    let cases = [
+        ("instant-hotkey", "  下一标签页 \t！ ", Action::Hotkey { keys: "ctrl+tab".into() }, "下一标签页"),
+        ("instant-app", "打开记事本。", Action::OpenApp { name: "记事本".into() }, "记事本"),
+    ];
+    for (name, words, expected, private) in cases {
+        let mut r = whole_rig(name, true);
+        r.a.cfg.model.quick = true;
+        r.a.forced_foreground = Some(77);
+        r.a.front.observe(77, Instant::now());
+        r.enter(words);
+
+        let sent: Vec<_> = r.jobs.try_iter().collect();
+        assert_eq!(sent.len(), 1, "{name}: exactly one executor job");
+        let Job::Do { action, basis, follows, .. } = &sent[0] else { panic!("{name}: a Do job") };
+        assert_eq!(action, &expected, "{name}");
+        assert_eq!((basis.foreground, basis.frame.w), (77, 1920), "{name}: current foreground and fresh frame");
+        assert!(!*follows, "{name}");
+        assert!(r.a.flights.is_empty(), "{name}: no quick, vision, or hedge request");
+        assert!(r.a.acting.as_ref().is_some_and(|a| a.instant.is_some()), "{name}: marked as an instant row");
+        assert!(r.a.task.finished.is_none(), "{name}: not finished before the executor reports");
+
+        r.executor(Kind::Done { changed: true }, false);
+        assert!(r.a.acting.is_none() && r.a.flights.is_empty(), "{name}: ended locally");
+        assert!(r.a.task.finished.is_some(), "{name}: task complete without another model turn");
+
+        let log = r.written();
+        assert!(!log.contains(private), "{name}: the original wording is not in telemetry");
+        assert!(!log.contains("ctrl+tab"), "{name}: action arguments are not in telemetry");
+        let events = events_in(&log);
+        let started = events.iter().find(|e| e["ev"] == "instant").expect("instant event");
+        assert_eq!((&started["rule"], &started["images"]), (&json!(if name == "instant-app" { "app.notepad" } else { "tab.next" }), &json!(0)));
+        assert_eq!(started["result"], "dispatched");
+        assert!(started["ms"].is_u64());
+        let ended = events.iter().find(|e| e["ev"] == "instant_done").expect("instant_done event");
+        assert_eq!((&ended["rule"], &ended["images"], &ended["result"]), (&started["rule"], &json!(0), &json!("done")));
+        assert!(ended["ms"].is_u64());
+        assert!(!events.iter().any(|e| e["ev"] == "ask"), "{name}: no model request was launched");
+    }
+}
+
+#[tokio::test]
+async fn instant_commands_fall_back_to_the_model_when_disabled_or_not_exact() {
+    let cases = [
+        ("instant-off", "刷新。", false),
+        ("instant-compound", "刷新。打开计算器", true),
+        ("instant-confirm", "确认打开记事本", true),
+        ("instant-refusal", "不要刷新", true),
+        ("instant-ambiguous", "查找一下", true),
+    ];
+    for (name, words, enabled) in cases {
+        let mut r = whole_rig(name, false);
+        r.a.cfg.model.instant = enabled;
+        r.a.cfg.model.quick = false;
+        r.a.forced_foreground = Some(10);
+        r.enter(words);
+        assert!(r.presses().is_empty(), "{name}: no deterministic action");
+        assert!(r.a.acting.is_none() && r.a.task.finished.is_none(), "{name}");
+        assert_eq!((r.asked(), looking(&r)), (Some("speech"), 1), "{name}: one normal model path");
+        assert!(!r.written().contains("\"ev\":\"instant\""), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_instant_command_falls_back_to_the_model_only_once() {
+    let mut r = whole_rig("instant-failed", false);
+    r.a.cfg.model.quick = false;
+    r.a.forced_foreground = Some(10);
+    r.a.front.observe(10, Instant::now());
+    r.enter("打开计算器。");
+    assert_eq!(r.presses(), ["open_app(\"计算器\")"]);
+    r.executor(Kind::Failed(("Windows refused the input", "Windows 拒绝了输入")), false);
+    assert!(r.a.acting.is_none() && r.a.task.finished.is_none());
+    assert_eq!((r.asked(), looking(&r)), (Some("speech"), 1), "one model fallback after executor failure");
+    let log = r.written();
+    assert!(events_in(&log).iter().any(|e| e["ev"] == "instant_done" && e["result"] == "failed" && e["images"] == 0));
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(10));
+        r.a.on_tick();
+    }
+    assert_eq!(looking(&r), 1, "no repeated fallback");
+
+    // A foreground rejection keeps the existing backoff and waits for a settled foreground before the one model fallback.
+    let mut r = whole_rig("instant-stale", false);
+    r.a.cfg.model.quick = false;
+    r.a.forced_foreground = Some(10);
+    r.a.front.observe(10, Instant::now());
+    r.enter("刷新。");
+    assert_eq!(r.presses(), ["hotkey(ctrl+r)"]);
+    r.a.forced_foreground = Some(20);
+    r.executor(Kind::Stale(OTHER_WINDOW), false);
+    assert_eq!((r.asked(), looking(&r)), (None, 0), "the backoff holds the fallback back");
+    assert_eq!((r.a.put_off, r.a.front.retreats), (Some("speech"), 1));
+    let events = events_in(&r.written());
+    assert!(events.iter().any(|e| e["ev"] == "instant_done" && e["result"] == "stale" && e["images"] == 0));
+    let until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < until && r.asked().is_none() {
+        std::thread::sleep(Duration::from_millis(20));
+        r.a.on_tick();
+    }
+    let id = r.flight();
+    assert_eq!((r.asked(), looking(&r), r.a.flights[&id].basis.foreground), (Some("speech"), 1, 20));
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(10));
+        r.a.on_tick();
+    }
+    assert_eq!(looking(&r), 1, "a foreground rejection still falls back only once");
+}
+
+#[tokio::test]
+async fn a_new_sentence_is_not_swallowed_by_an_instant_command_in_progress() {
+    let mut r = whole_rig("instant-overtaken", false);
+    r.a.cfg.model.quick = false;
+    r.a.forced_foreground = Some(10);
+    r.a.front.observe(10, Instant::now());
+    r.enter("打开记事本。");
+    assert!(r.a.acting.as_ref().is_some_and(|a| a.instant.is_some()));
+    r.enter("再写一段话");
+    assert_eq!((r.asked(), r.a.dirty), (None, true), "the newer words wait for the running step");
+    r.executor(Kind::Done { changed: true }, false);
+    assert!(r.a.task.finished.is_none(), "the older shortcut does not finish the newer request");
+    assert_eq!((r.asked(), looking(&r)), (Some("speech"), 1));
+    let events = events_in(&r.written());
+    assert!(events.iter().any(|e| e["ev"] == "instant_done" && e["result"] == "superseded"));
+}
+
+#[tokio::test]
+async fn instant_commands_respect_confirmation_cancellation_and_foreground_backoff() {
+    let mut r = whole_rig("instant-question", false);
+    r.a.cfg.model.quick = false;
+    r.a.forced_foreground = Some(10);
+    r.enter("把这封信发出去");
+    let id = r.flight();
+    r.reply(id, Action::AskConfirm { what: "发送邮件".into() });
+    assert!(r.a.confirm.is_some());
+    r.enter("刷新");
+    assert!(r.a.confirm.is_none() && r.a.acting.is_none(), "a sentence declining a pending confirmation stays on the model path");
+    assert_eq!((r.asked(), looking(&r)), (Some("speech"), 1));
+    assert!(!events_in(&r.written()).iter().any(|e| e["ev"] == "instant"));
+
+    let mut r = whole_rig("instant-stopped", false);
+    r.a.forced_foreground = Some(10);
+    r.enter("刷新");
+    r.enter("停止");
+    assert!(r.a.acting.is_none() && r.a.flights.is_empty() && r.a.task.heard.is_empty());
+    let events = events_in(&r.written());
+    assert!(events.iter().any(|e| e["ev"] == "instant_done" && e["result"] == "cancelled"));
+    assert!(!events.iter().any(|e| e["ev"] == "ask"), "stop does not restart the cancelled shortcut");
+
+    let mut r = whole_rig("instant-takeover", false);
+    r.a.forced_foreground = Some(10);
+    r.enter("刷新");
+    r.a.on_guard(GuardEv::Takeover(Touch::Button));
+    r.executor(Kind::Aborted { typed: 0 }, false);
+    assert!(r.a.paused.is_some() && r.a.acting.is_none() && r.a.flights.is_empty());
+    assert!(!events_in(&r.written()).iter().any(|e| e["ev"] == "ask"), "a user takeover does not trigger a model fallback");
+
+    let mut r = whole_rig("instant-backoff", false);
+    r.a.cfg.model.quick = false;
+    r.a.forced_foreground = Some(10);
+    r.a.front.observe(10, Instant::now() - Duration::from_secs(2));
+    r.a.front.retreat(Instant::now());
+    r.enter("刷新");
+    assert!(r.a.acting.is_none() && r.a.flights.is_empty(), "an exact command cannot bypass a foreground retry delay");
+    assert_eq!(r.a.put_off, Some("speech"));
 }
