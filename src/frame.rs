@@ -421,7 +421,9 @@ impl Inner {
         let going = recent.len() >= 5 && recent.first().zip(recent.last()).is_some_and(|(a, b)| b.0 - a.0 >= Duration::from_millis(400) && at - b.0 <= Duration::from_millis(250));
         if going && !sums.is_empty() {
             sums.sort_unstable();
-            c.threshold = threshold.max(sums[sums.len() / 2] * 3);
+            // Use the busiest recent baseline frame, so a snow patch that happens to visit a new
+            // square on the next picture cannot cross a median-sized edge.
+            c.threshold = threshold.max(sums[sums.len() - 1] * 3);
         }
         c.blind = c.restless.iter().filter(|&&r| r).count() * 2 > c.restless.len().max(1);
         c
