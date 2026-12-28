@@ -35,7 +35,7 @@ fn rig(name: &str) -> Rig {
     let log = Log::open(&dir, true).unwrap();
     let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget { daily_usd: 1.0, total_usd: 0.0 }, Default::default()).unwrap();
     let key = Key::fake("test");
-    let vision = Vision { http: crate::vision::client().unwrap(), auth: Auth::Key(key.clone()), provider: cfg.provider.clone(), quality: 85, prompts: Default::default(), case: Case { screens: true, ask_first: true, ..Case::default() }, line: None };
+    let vision = Vision { http: crate::vision::client().unwrap(), auth: Auth::Key(key.clone()), provider: cfg.provider.clone(), quality: 85, prompts: Default::default(), case: Case { screens: true, ask_first: true, ..Case::default() }, line: None, cache: Default::default() };
     let vision = Vision { provider: crate::config::Provider { url: "http://127.0.0.1:9/".into(), ..vision.provider.clone() }, ..vision };
     let hearing = Hearing::Always { live: cfg.duplex().unwrap(), key, http: vision.http.clone() };
     let store = Arc::new(FrameStore::default());
@@ -2251,7 +2251,7 @@ impl Rig {
         // the program adds the end of the address by itself
         let provider = crate::config::Provider { url: url.trim_end_matches("responses").into(), ..self.a.cfg.provider.clone() };
         let case = Case { small: line.is_some(), ..old.case };
-        self.a.vision = Arc::new(Vision { http: old.http.clone(), auth: Auth::Key(Key::fake("test")), provider, quality: 85, prompts: old.prompts.clone(), case, line });
+        self.a.vision = Arc::new(Vision { http: old.http.clone(), auth: Auth::Key(Key::fake("test")), provider, quality: 85, prompts: old.prompts.clone(), case, line, cache: old.cache.clone() });
     }
 
     /// Talk to a stand-in for OpenAI that answers over a line. Questions without a picture find nobody.
