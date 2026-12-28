@@ -1986,11 +1986,16 @@ async fn a_row_ends_where_a_look_or_the_users_word_is_needed() {
     r.answers(id, vec![label("t", 700, 700, "这里"), click(100, 100), text("你好")]);
     assert!(r.presses().is_empty() && r.a.acting.is_none());
     assert_eq!(r.marks(), ["t"]);
-    // An element action after a mark also relies on seeing the mark first, so it waits for a fresh picture.
+}
+
+#[tokio::test]
+async fn an_element_action_after_a_mark_waits_for_a_fresh_picture() {
+    let mut r = rig("uia-after-mark");
+    r.hear("标出来，再点第一个元素，然后输入", 0.9, 0.9);
     let id = r.flight();
     r.answers(id, vec![label("u", 800, 700, "那里"), Action::ClickElement { id: 1 }, text("你好")]);
     assert!(r.presses().is_empty() && r.a.acting.is_none());
-    assert_eq!(r.marks(), ["t", "u"]);
+    assert_eq!(r.marks(), ["u"]);
 }
 
 #[tokio::test]
