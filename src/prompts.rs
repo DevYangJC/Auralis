@@ -352,7 +352,7 @@ mod tests {
             all += 1;
         }
         kinds.extend(["double_click", "right_click", "move"].into_iter().filter(|n| t.contains(n)).map(String::from));
-        assert_eq!((kinds.len(), all > 20), (15, true), "{kinds:?}");
+        assert_eq!((kinds.len(), all > 20), (18, true), "{kinds:?}");
         assert!(kinds.iter().all(|k| p.tool("act").contains(k.as_str())));
         assert!(t.contains("look_closer") && Action::from_fields("wait", &fields(r#"{"do":"wait"}"#).closed) == Some(Action::Wait { on: WaitFor::Screen }));
         let other = Prompts::default().main(ALL);
