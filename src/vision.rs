@@ -13,7 +13,8 @@ use base64::Engine;
 use futures_util::StreamExt;
 use reqwest::header::AUTHORIZATION;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 pub enum ModelEv {
@@ -94,12 +95,139 @@ fn url(jpeg: &[u8]) -> String {
     format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(jpeg))
 }
 
+const ENCODED_CACHE_SIZE: usize = 8;
+
+struct EncodedImage {
+    jpeg: Arc<Vec<u8>>,
+    data_url: Arc<str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RenderKey {
+    Whole { size: (u32, u32) },
+    View { area: [u32; 4], size: (u32, u32), ring: Option<(i32, i32)> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CacheKey {
+    frame: usize,
+    quality: u8,
+    render: RenderKey,
+}
+
+struct CacheEntry {
+    key: CacheKey,
+    /// Identity only: an entry must not keep the frame pixels alive.
+    frame: Weak<Frame>,
+    image: Arc<EncodedImage>,
+}
+
+struct CacheInner {
+    entries: VecDeque<CacheEntry>,
+    capacity: usize,
+    stats: CacheStats,
+}
+
+/// Hit, miss, and eviction counters, either cumulative or for one encoding pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+impl CacheStats {
+    fn add(&mut self, other: Self) {
+        self.hits += other.hits;
+        self.misses += other.misses;
+        self.evictions += other.evictions;
+    }
+}
+
+/// A small bounded LRU of JPEG bytes and their data URLs for immutable `Arc<Frame>` values.
+#[derive(Clone)]
+pub struct EncodedCache {
+    inner: Arc<Mutex<CacheInner>>,
+}
+
+impl Default for EncodedCache {
+    fn default() -> Self {
+        Self::new(ENCODED_CACHE_SIZE)
+    }
+}
+
+impl EncodedCache {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(CacheInner {
+                entries: VecDeque::with_capacity(capacity.max(1)),
+                capacity: capacity.max(1),
+                stats: CacheStats::default(),
+            })),
+        }
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        self.inner.lock().unwrap().stats
+    }
+
+    fn whole(&self, frame: &Arc<Frame>, quality: u8, size: (u32, u32)) -> Result<(Arc<EncodedImage>, CacheStats)> {
+        let key = CacheKey { frame: Arc::as_ptr(frame) as usize, quality, render: RenderKey::Whole { size } };
+        self.encoded(frame, key, || frame.jpeg_in(quality, size))
+    }
+
+    fn view(&self, frame: &Arc<Frame>, view: &View, quality: u8) -> Result<(Arc<EncodedImage>, CacheStats)> {
+        let key = CacheKey {
+            frame: Arc::as_ptr(frame) as usize,
+            quality,
+            render: RenderKey::View { area: view.area, size: view.size, ring: view.ring },
+        };
+        self.encoded(frame, key, || view.jpeg(frame, quality))
+    }
+
+    fn encoded(&self, frame: &Arc<Frame>, key: CacheKey, encode: impl FnOnce() -> Result<Vec<u8>>) -> Result<(Arc<EncodedImage>, CacheStats)> {
+        {
+            let mut state = self.inner.lock().unwrap();
+            if let Some(image) = take_cached(&mut state.entries, key, frame) {
+                state.stats.hits += 1;
+                return Ok((image, CacheStats { hits: 1, ..CacheStats::default() }));
+            }
+            state.stats.misses += 1;
+        }
+
+        // Encode without holding the lock: other requests can keep using the cache meanwhile.
+        let jpeg = Arc::new(encode()?);
+        let image = Arc::new(EncodedImage { data_url: Arc::from(url(&jpeg)), jpeg });
+        let mut state = self.inner.lock().unwrap();
+        state.entries.retain(|entry| entry.key != key);
+        state.entries.push_back(CacheEntry { key, frame: Arc::downgrade(frame), image: image.clone() });
+        let mut evictions = 0;
+        while state.entries.len() > state.capacity {
+            state.entries.pop_front();
+            state.stats.evictions += 1;
+            evictions += 1;
+        }
+        Ok((image, CacheStats { misses: 1, evictions, ..CacheStats::default() }))
+    }
+}
+
+/// Find a live entry, promote it to newest, and return the immutable encoded image.
+fn take_cached(entries: &mut VecDeque<CacheEntry>, key: CacheKey, frame: &Arc<Frame>) -> Option<Arc<EncodedImage>> {
+    let index = entries.iter().position(|entry| {
+        entry.key == key && entry.frame.upgrade().is_some_and(|old| Arc::ptr_eq(&old, frame))
+    })?;
+    let entry = entries.remove(index)?;
+    let image = entry.image.clone();
+    entries.push_back(entry);
+    Some(image)
+}
+
 /// The pictures of one question as data URLs.
 #[derive(Default)]
 struct Pictures {
-    now: Option<String>,
+    now: Option<Arc<EncodedImage>>,
     back: Vec<(i32, String)>,
-    views: Vec<(View, String)>,
+    views: Vec<(View, Arc<EncodedImage>)>,
 }
 
 /// Every request brings its own credentials.
@@ -125,6 +253,7 @@ pub struct Vision {
     pub case: Case,
     /// For one long conversation.
     pub line: Option<Line>,
+    pub cache: EncodedCache,
 }
 
 /// Where the pieces of an answer come from.
@@ -416,8 +545,8 @@ impl Vision {
         for (id, url) in &see.back {
             content.extend(picture(format!("Earlier screen {id}, only to look at:"), url));
         }
-        for (view, url) in &see.views {
-            content.extend(picture(view.text.clone(), url).map(|mut part| {
+        for (view, image) in &see.views {
+            content.extend(picture(view.text.clone(), image.data_url.as_ref()).map(|mut part| {
                 if view.once {
                     part[ONCE] = json!(true);
                 }
@@ -425,8 +554,8 @@ impl Vision {
             }));
         }
         // the whole screen comes last: on it the model says where to press
-        if let Some(url) = &see.now {
-            content.extend(picture(format!("Screen now, {}x{} pixels:", a.size.0, a.size.1), url));
+        if let Some(image) = &see.now {
+            content.extend(picture(format!("Screen now, {}x{} pixels:", a.size.0, a.size.1), image.data_url.as_ref()));
         }
         input.push(json!({"role": "user", "content": content}));
         set("instructions", json!(self.prompts.main(self.case)));
@@ -451,16 +580,24 @@ impl Vision {
         let silent = if a.think || self.provider.ponders() { SILENT_THINKING } else { SILENT };
         *size = a.size;
         let whole = a.size;
-        let see = tokio::task::spawn_blocking(move || {
+        let cache = self.cache.clone();
+        let (see, cache_used) = tokio::task::spawn_blocking(move || {
             let mut see = Pictures { back: back.iter().map(|(id, jpeg)| (*id, url(jpeg))).collect(), ..Pictures::default() };
+            let mut used = CacheStats::default();
             if let Some(f) = frame {
-                see.now = Some(url(&f.jpeg_in(quality, whole)?));
-                see.views = views.into_iter().map(|v| v.jpeg(&f, quality).map(|j| (v, url(&j)))).collect::<Result<_>>()?;
+                let (image, report) = cache.whole(&f, quality, whole)?;
+                see.now = Some(image);
+                used.add(report);
+                for v in views {
+                    let (image, report) = cache.view(&f, &v, quality)?;
+                    used.add(report);
+                    see.views.push((v, image));
+                }
             }
-            anyhow::Ok(see)
+            anyhow::Ok((see, used))
         })
         .await??;
-        let kb = see.now.iter().chain(see.views.iter().map(|v| &v.1)).map(|u| u.len()).sum::<usize>() / 1024;
+        let kb = see.now.iter().map(|image| image.data_url.len()).chain(see.views.iter().map(|v| v.1.data_url.len())).sum::<usize>() / 1024;
         let encoded = t0.elapsed().as_millis() as u64;
         let mut body = self.body(&a, &see);
         if let Some(p) = self.auth.plan() {
@@ -493,7 +630,8 @@ impl Vision {
                     let (u, worth) = (&r["usage"], token_cost(&self.provider.model, &self.provider.price, paid, &r["usage"]));
                     let usd = if self.auth.plan().is_some() { 0.0 } else { worth };
                     let usage = json!({"in": u["input_tokens"], "cached": u["input_tokens_details"]["cached_tokens"], "written": u["input_tokens_details"]["cache_write_tokens"],
-                        "out": u["output_tokens"], "thought": u["output_tokens_details"]["reasoning_tokens"], "kb": kb, "encoded_ms": encoded, "headers_ms": headers, "server_ms": server});
+                        "out": u["output_tokens"], "thought": u["output_tokens_details"]["reasoning_tokens"], "kb": kb, "encoded_ms": encoded, "headers_ms": headers, "server_ms": server,
+                        "cache_hits": cache_used.hits, "cache_misses": cache_used.misses, "cache_evictions": cache_used.evictions});
                     if let Some(h) = hold.take() {
                         let mut info = json!({"model": self.provider.model, "tier": tier, "usage": usage});
                         if self.auth.plan().is_some() {
@@ -690,8 +828,158 @@ mod tests {
 
     use crate::chatgpt::tests::{server, signed_in};
     use crate::config::Budget;
+    use crate::key::Key;
     use crate::ledger::Ledger;
-    use std::sync::Mutex;
+
+    #[test]
+    fn the_same_frame_reuses_its_encoded_data_url() {
+        let cache = EncodedCache::new(2);
+        let frame = Arc::new(crate::frame::tests::flat(64, 36, 9));
+        let (first, first_stats) = cache.whole(&frame, 85, (64, 36)).unwrap();
+        let (second, second_stats) = cache.whole(&frame, 85, (64, 36)).unwrap();
+
+        assert_eq!(first_stats, CacheStats { misses: 1, ..CacheStats::default() });
+        assert_eq!(second_stats, CacheStats { hits: 1, ..CacheStats::default() });
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first.jpeg, &second.jpeg));
+        assert!(Arc::ptr_eq(&first.data_url, &second.data_url));
+        assert!(first.data_url.starts_with("data:image/jpeg;base64,"));
+        assert_eq!(cache.stats(), CacheStats { hits: 1, misses: 1, evictions: 0 });
+    }
+
+    #[test]
+    fn size_quality_and_frame_identity_are_part_of_the_key() {
+        let cache = EncodedCache::new(8);
+        let frame = Arc::new(crate::frame::tests::flat(64, 36, 9));
+        let same_pixels = Arc::new(crate::frame::tests::flat(64, 36, 9));
+        let (base, _) = cache.whole(&frame, 85, (64, 36)).unwrap();
+        let (smaller, _) = cache.whole(&frame, 85, (32, 18)).unwrap();
+        let (better, _) = cache.whole(&frame, 90, (64, 36)).unwrap();
+        let (other, _) = cache.whole(&same_pixels, 85, (64, 36)).unwrap();
+
+        assert!(!Arc::ptr_eq(&base, &smaller));
+        assert!(!Arc::ptr_eq(&base, &better));
+        assert!(!Arc::ptr_eq(&base, &other));
+        assert!(base.data_url == other.data_url, "identical pixels still come from separate immutable frames");
+        assert_eq!(cache.stats(), CacheStats { hits: 0, misses: 4, evictions: 0 });
+    }
+
+    #[test]
+    fn view_area_size_and_ring_are_part_of_the_key_but_its_text_is_not() {
+        let cache = EncodedCache::new(8);
+        let frame = Arc::new(crate::frame::tests::flat(64, 36, 9));
+        let view = View { area: [0, 0, 64, 36], size: (64, 36), ring: None, text: "crop".into(), once: true };
+        let (base, _) = cache.view(&frame, &view, 85).unwrap();
+        let changed_text = View { text: "same crop, other words".into(), once: false, ..view.clone() };
+        let (same, same_stats) = cache.view(&frame, &changed_text, 85).unwrap();
+        assert!(Arc::ptr_eq(&base, &same));
+        assert_eq!(same_stats.hits, 1, "metadata does not change image bytes");
+
+        let changed = [
+            View { area: [1, 0, 64, 36], ..view.clone() },
+            View { size: (32, 18), ..view.clone() },
+            View { ring: Some((16, 18)), ..view.clone() },
+        ];
+        for crop in changed {
+            let (other, stats) = cache.view(&frame, &crop, 85).unwrap();
+            assert!(!Arc::ptr_eq(&base, &other));
+            assert_eq!(stats.misses, 1);
+        }
+        assert_eq!(cache.stats(), CacheStats { hits: 1, misses: 4, evictions: 0 });
+    }
+
+    #[test]
+    fn concurrent_readers_share_the_same_immutable_encoding() {
+        let cache = EncodedCache::new(2);
+        let frame = Arc::new(crate::frame::tests::flat(64, 36, 9));
+        let (encoded, _) = cache.whole(&frame, 85, (64, 36)).unwrap();
+        std::thread::scope(|threads| {
+            let expected = encoded.clone();
+            let readers: Vec<_> = (0..8)
+                .map(|_| {
+                    let (cache, frame, expected) = (cache.clone(), frame.clone(), expected.clone());
+                    threads.spawn(move || {
+                        let (got, stats) = cache.whole(&frame, 85, (64, 36)).unwrap();
+                        assert!(Arc::ptr_eq(&got, &expected));
+                        assert_eq!(stats, CacheStats { hits: 1, ..CacheStats::default() });
+                    })
+                })
+                .collect();
+            for reader in readers {
+                reader.join().unwrap();
+            }
+        });
+        assert_eq!(cache.stats(), CacheStats { hits: 8, misses: 1, evictions: 0 });
+    }
+
+    #[test]
+    fn the_cache_is_lru_bounded_and_does_not_keep_frames_alive() {
+        let cache = EncodedCache::new(2);
+        let frames: Vec<_> = (1..=3).map(|v| Arc::new(crate::frame::tests::flat(64, 36, v))).collect();
+        let (first, _) = cache.whole(&frames[0], 85, (64, 36)).unwrap();
+        let (_, _) = cache.whole(&frames[1], 85, (64, 36)).unwrap();
+        let (again, _) = cache.whole(&frames[0], 85, (64, 36)).unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "the first entry was promoted to newest");
+
+        let (_, third_stats) = cache.whole(&frames[2], 85, (64, 36)).unwrap();
+        assert_eq!(third_stats.evictions, 1);
+        let (_, second_again) = cache.whole(&frames[1], 85, (64, 36)).unwrap();
+        assert_eq!(second_again, CacheStats { misses: 1, evictions: 1, ..CacheStats::default() }, "the least recently used entry was evicted");
+        assert_eq!(cache.stats(), CacheStats { hits: 1, misses: 4, evictions: 2 });
+
+        let weak = Arc::downgrade(&frames[0]);
+        drop(frames);
+        drop(first);
+        drop(again);
+        assert!(weak.upgrade().is_none(), "the cache holds only Weak frame identities");
+    }
+
+    #[tokio::test]
+    async fn repeated_requests_report_cache_hits_and_misses() {
+        let sent = Arc::new(Mutex::new(vec![]));
+        let recorded = sent.clone();
+        let url = server(move |r| {
+            let (_, body) = r.split_once("\r\n\r\n").unwrap();
+            recorded.lock().unwrap().push(serde_json::from_str::<Value>(body).unwrap());
+            a_click()
+        })
+        .await;
+        let dir = std::env::temp_dir().join(format!("auralis-vision-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider = Provider { url, ..Provider::default() };
+        let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget::default(), provider.price.clone()).unwrap();
+        let vision = Vision {
+            http: client().unwrap(),
+            auth: Auth::Key(Key::fake("test")),
+            provider,
+            quality: 85,
+            prompts: Arc::default(),
+            case: Case::default(),
+            line: None,
+            cache: EncodedCache::new(2),
+        };
+        let frame = Arc::new(crate::frame::tests::flat(64, 36, 9));
+        let mut usages = vec![];
+        for _ in 0..2 {
+            let ask = Ask { frame: Some(frame.clone()), size: (64, 36), ..Ask::quick("点一下".into(), (false, false)) };
+            let hold = ledger.hold(&vision.provider.model, &vision.provider.tier, 1).unwrap();
+            vision
+                .ask(ask, hold, |_, e| {
+                    if let ModelEv::End { usage, .. } = e {
+                        usages.push(usage);
+                    }
+                })
+                .await;
+        }
+        let sent = std::mem::take(&mut *sent.lock().unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+
+        assert_eq!(usages.len(), 2);
+        assert_eq!((usages[0]["cache_hits"].as_u64(), usages[0]["cache_misses"].as_u64()), (Some(0), Some(1)));
+        assert_eq!((usages[1]["cache_hits"].as_u64(), usages[1]["cache_misses"].as_u64()), (Some(1), Some(0)));
+        assert!(sent[0]["input"] == sent[1]["input"], "the second request sends the cached data URL unchanged");
+    }
 
     /// Ask on the plan. `f` plays the server; returns what came out, what was sent, and what it was worth.
     async fn on_plan(name: &str, times: usize, f: impl Fn(usize) -> (u16, String) + Send + Sync + 'static) -> (Vec<String>, Vec<(String, Value)>, f64) {
@@ -709,7 +997,7 @@ mod tests {
         let (plan, dir) = signed_in(name, 3600, &renew);
         let provider = Provider { url, ..Provider::default() };
         let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget::default(), provider.price.clone()).unwrap().on_plan(true);
-        let vision = Vision { http: client().unwrap(), auth: Auth::Plan(plan), provider, quality: 85, prompts: Arc::default(), case: Case::default(), line: None };
+        let vision = Vision { http: client().unwrap(), auth: Auth::Plan(plan), provider, quality: 85, prompts: Arc::default(), case: Case::default(), line: None, cache: Default::default() };
         let mut out = vec![];
         for _ in 0..times {
             let ask = Ask { frame: Some(Arc::new(crate::frame::tests::flat(64, 36, 9))), size: (64, 36), ..Ask::quick("点一下".into(), (false, false)) };
@@ -796,7 +1084,7 @@ mod tests {
         let line = Line::new(&url, auth.clone(), crate::log::Log::open(&dir, true).unwrap());
         let conn = crate::conversation::tests::connected(&line).await;
         let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget::default(), Default::default()).unwrap().on_plan(true);
-        let vision = Vision { http: client().unwrap(), auth, provider: Provider::default(), quality: 85, prompts: Arc::default(), case: Case::default(), line: Some(line.clone()) };
+        let vision = Vision { http: client().unwrap(), auth, provider: Provider::default(), quality: 85, prompts: Arc::default(), case: Case::default(), line: Some(line.clone()), cache: Default::default() };
         let (mut from, mut results) = (None, vec![]);
         for _ in 0..2 {
             let link = Link { conn, from: from.take(), results: std::mem::take(&mut results), thinking: false };

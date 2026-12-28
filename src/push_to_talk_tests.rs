@@ -457,7 +457,7 @@ fn deepseek(r: &mut Rig, url: String) {
     let line = crate::conversation::Line::telling_all(&provider.at("responses"), Auth::Key(Key::fake("test")), r.a.log.clone(), crate::vision::client().unwrap());
     let old = r.a.vision.clone();
     let case = Case { small: false, parts: true, whole: true, ..old.case };
-    r.a.vision = Arc::new(Vision { http: old.http.clone(), auth: Auth::Key(Key::fake("test")), provider: provider.clone(), quality: 85, prompts: Arc::new(crate::prompts::Prompts::of(Api::DeepSeek)), case, line: Some(line) });
+    r.a.vision = Arc::new(Vision { http: old.http.clone(), auth: Auth::Key(Key::fake("test")), provider: provider.clone(), quality: 85, prompts: Arc::new(crate::prompts::Prompts::of(Api::DeepSeek)), case, line: Some(line), cache: Default::default() });
     r.a.cfg = cfg;
     // The scripted provider expects one request at a time; image encoding in an unoptimized test build can otherwise outlast the hedge delay.
     r.a.cfg.model.hedge_ms = 60_000;
@@ -602,11 +602,23 @@ async fn a_long_conversation_is_shortened() {
     r.a.cfg.provider.keep_tokens = 5000;
     r.type_in("点五下");
     r.until("the end", |r| r.a.task.finished.is_some()).await;
+    r.until("the last usage report", |r| r.a.flights.is_empty()).await;
     let mut seen = vec![];
     while let Ok(q) = asked.try_recv() {
         seen.push(pictures(&q));
     }
     assert!(seen.len() == 6 && seen.iter().all(|n| *n <= 2), "old pictures go: {seen:?}");
+    let answered: Vec<Value> = r
+        .written()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["ev"] == "answered")
+        .collect();
+    let hits: u64 = answered.iter().filter_map(|event| event["usage"]["cache_hits"].as_u64()).sum();
+    let misses: u64 = answered.iter().filter_map(|event| event["usage"]["cache_misses"].as_u64()).sum();
+    let encoded_ms: Vec<_> = answered.iter().filter_map(|event| event["usage"]["encoded_ms"].as_u64()).collect();
+    println!("six-frame encoding: {encoded_ms:?} ms; hits={hits}, misses={misses}");
+    assert_eq!((answered.len(), hits, misses), (6, 5, 1), "the same immutable screen is encoded once and reused");
 }
 
 /// Whoever chooses DeepSeek needs neither a key nor an address of OpenAI.
