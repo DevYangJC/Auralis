@@ -76,6 +76,7 @@ async fn the_work_goes_on_while_the_user_talks_and_the_rest_waits_for_the_words(
     assert_eq!(r.presses(), ["click(100, 100)", "click(200, 100)"], "the next step is begun while the user talks");
     assert_eq!(r.a.generation.load(Ordering::Relaxed), before);
     assert_eq!(r.tag(), ("聆听中", true));
+    assert_eq!(r.a.bar.as_ref().map(|b| b.kind), Some(crate::overlay::BarKind::Listening));
     // the words are there: the second step is finished, the third one is not begun, and what comes later in the answer is too late
     r.written_down(talk, Ok("算一加二"));
     assert_eq!(r.a.generation.load(Ordering::Relaxed), before, "the step at hand is not broken off");

@@ -27,6 +27,21 @@
 
 The interface, default prompts, and local spoken stop/confirm phrases are in Chinese. The model follows the language you use.
 
+## Aurora Obsidian interface
+
+<p align="center">
+  <img src="assets/ui-status-capsule.png" alt="Auralis Aurora Obsidian status capsule in listening, transcribing, working, and waiting states" width="100%">
+</p>
+
+Auralis now carries the midnight navy, aurora cyan, ice blue, violet, and champagne gold of its emblem onto the desktop. Its 46 px status capsule keeps clicks passing through, never takes focus, stays out of screen captures, and scales with the active display.
+
+- **Listening** breathes in aurora cyan;
+- **Transcribing** uses ice blue and a quiet progress glint;
+- **Working** shows the model's task name in champagne gold with an indeterminate progress line;
+- **Waiting** slows down to a faint violet pulse and keeps the stop control close at hand.
+
+The custom pointer now uses the same midnight navy and emits an aurora-cyan click ripple. Default annotations use the emblem's violet and navy plate. When Windows client-area animations are disabled, the capsule switches immediately to a static, fully visible state.
+
 ## Voice, in four modes
 
 | Mode | Best for | Model path |

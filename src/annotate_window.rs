@@ -2,8 +2,9 @@
 //! The window lets clicks through and never takes the focus, but unlike the second pointer it is captured,
 //! so the model sees what it drew.
 use crate::annotate::{Draw, Layer, Measure, P, Painter, Rf, Rgb, brightness};
-use crate::overlay::Bar;
+use crate::overlay::{Bar, BarKind};
 use anyhow::Result;
+use std::time::Instant;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use windows::Win32::Foundation::*;
@@ -14,7 +15,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, w};
+use windows::core::{BOOL, HSTRING, w};
 use windows_numerics::Vector2;
 
 const FONT: &str = "Microsoft YaHei UI";
@@ -75,6 +76,7 @@ pub struct D2 {
     target: ID2D1DCRenderTarget,
     stroke: ID2D1StrokeStyle,
     formats: RefCell<HashMap<u32, IDWriteTextFormat>>,
+    layouts: RefCell<HashMap<(String, u32, u32, bool), IDWriteTextLayout>>,
     dib: Option<Dib>,
 }
 
@@ -103,7 +105,7 @@ impl D2 {
                 dashOffset: 0.0,
             };
             let stroke = factory.CreateStrokeStyle(&round, None)?;
-            Ok(Self { factory, dw, target, stroke, formats: RefCell::new(HashMap::new()), dib: None })
+            Ok(Self { factory, dw, target, stroke, formats: RefCell::new(HashMap::new()), layouts: RefCell::new(HashMap::new()), dib: None })
         }
     }
 
@@ -119,9 +121,22 @@ impl D2 {
         Ok(f)
     }
 
-    fn layout(&self, text: &str, font: f32, max_w: f32) -> Result<IDWriteTextLayout> {
+    fn layout(&self, text: &str, font: f32, max_w: f32, center: bool) -> Result<IDWriteTextLayout> {
+        let key = (text.to_string(), (font * 10.0).round() as u32, (max_w * 4.0).round() as u32, center);
+        if let Some(layout) = self.layouts.borrow().get(&key) {
+            return Ok(layout.clone());
+        }
         let wide: Vec<u16> = text.encode_utf16().collect();
-        Ok(unsafe { self.dw.CreateTextLayout(&wide, &self.format(font)?, max_w.max(1.0), 1e5)? })
+        let layout = unsafe { self.dw.CreateTextLayout(&wide, &self.format(font)?, max_w.max(1.0), 1e5)? };
+        if center {
+            unsafe { layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)? };
+        }
+        let mut cache = self.layouts.borrow_mut();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(key, layout.clone());
+        Ok(layout)
     }
 
     /// Paint `draws` over `area` (whole desktop pixels) into the picture; returns its size in pixels.
@@ -167,6 +182,23 @@ impl D2 {
                             t.FillRectangle(&D2D_RECT_F { left: *x0, top: *y0, right: *x1, bottom: *y1 }, &brush);
                         }
                     }
+                    Draw::Rounded { rect: [x0, y0, x1, y1], radius, color, alpha } => {
+                        let radius = radius.clamp(0.0, ((x1 - x0).abs().min((y1 - y0).abs())) / 2.0);
+                        brush.SetColor(&rgba(*color, *alpha));
+                        let rect = D2D_RECT_F { left: *x0, top: *y0, right: *x1, bottom: *y1 };
+                        t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius }, &brush);
+                    }
+                    Draw::Outline { rect: [x0, y0, x1, y1], radius, ellipse, width, color, alpha } => {
+                        brush.SetColor(&rgba(*color, *alpha));
+                        if *ellipse {
+                            let (rx, ry) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
+                            t.DrawEllipse(&D2D1_ELLIPSE { point: v((x0 + rx, y0 + ry)), radiusX: rx, radiusY: ry }, &brush, *width, &self.stroke);
+                        } else {
+                            let radius = radius.clamp(0.0, ((x1 - x0).abs().min((y1 - y0).abs())) / 2.0);
+                            let rect = D2D_RECT_F { left: *x0, top: *y0, right: *x1, bottom: *y1 };
+                            t.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius }, &brush, *width, &self.stroke);
+                        }
+                    }
                     Draw::Text { area: [x0, y0, x1, y1], text, font, pad, center, color, plate, alpha } => {
                         if let Some(p) = plate {
                             let radius = (pad.1 * 1.25).min((y1 - y0) / 2.0);
@@ -178,10 +210,7 @@ impl D2 {
                             continue;
                         }
                         // the same width it was measured with, so lines break where they will in the end
-                        let layout = self.layout(text, *font, x1 - x0 - 2.0 * pad.0 + 1.0)?;
-                        if *center {
-                            layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-                        }
+                        let layout = self.layout(text, *font, x1 - x0 - 2.0 * pad.0 + 1.0, *center)?;
                         let at = (x0 + pad.0, y0 + pad.1);
                         if plate.is_none() && !center {
                             // letters right on the screen get an edge, so that they can be read on anything
@@ -218,7 +247,7 @@ fn whole(a: Rf) -> Rf {
 impl Measure for D2 {
     fn text(&self, text: &str, font: f32, max_w: f32) -> (f32, f32) {
         let mut m = DWRITE_TEXT_METRICS::default();
-        match self.layout(text, font, max_w).and_then(|l| unsafe { l.GetMetrics(&mut m) }.map_err(Into::into)) {
+        match self.layout(text, font, max_w, false).and_then(|l| unsafe { l.GetMetrics(&mut m) }.map_err(Into::into)) {
             Ok(()) => (m.widthIncludingTrailingWhitespace.min(max_w).ceil(), m.height.ceil()),
             Err(_) => (text.chars().count() as f32 * font, font * 1.4),
         }
@@ -323,67 +352,367 @@ impl Painter for Canvas {
     }
 }
 
+// Aurora Obsidian palette, taken from assets/logo-mark.svg and assets/banner.svg.
+const NIGHT: Rgb = Rgb(7, 17, 31);
+const MIDNIGHT: Rgb = Rgb(11, 28, 51);
+const AURORA_CYAN: Rgb = Rgb(56, 217, 255);
+const ICE_BLUE: Rgb = Rgb(125, 155, 255);
+const AURORA_VIOLET: Rgb = Rgb(139, 124, 255);
+const CHAMPAGNE: Rgb = Rgb(233, 200, 138);
+const STARLIGHT: Rgb = Rgb(245, 247, 251);
+const CORAL: Rgb = Rgb(255, 132, 146);
+
+fn accent(kind: BarKind) -> Rgb {
+    match kind {
+        BarKind::Listening => AURORA_CYAN,
+        BarKind::Transcribing => ICE_BLUE,
+        BarKind::Working => CHAMPAGNE,
+        BarKind::Waiting => AURORA_VIOLET,
+    }
+}
+
+fn state_label(kind: BarKind) -> &'static str {
+    match kind {
+        BarKind::Listening => "正在听你说",
+        BarKind::Transcribing => "正在理解语音",
+        BarKind::Working => "正在为你操作",
+        BarKind::Waiting => "等待下一步",
+    }
+}
+
+fn grow([x0, y0, x1, y1]: Rf, by: f32) -> Rf {
+    [x0 - by, y0 - by, x1 + by, y1 + by]
+}
+
+fn fade(draw: Draw, reveal: f32) -> Draw {
+    let reveal = reveal.clamp(0.0, 1.0);
+    match draw {
+        Draw::Fill { rect, ellipse, color, alpha } => Draw::Fill { rect, ellipse, color, alpha: alpha * reveal },
+        Draw::Rounded { rect, radius, color, alpha } => Draw::Rounded { rect, radius, color, alpha: alpha * reveal },
+        Draw::Outline { rect, radius, ellipse, width, color, alpha } => Draw::Outline { rect, radius, ellipse, width, color, alpha: alpha * reveal },
+        Draw::Stroke { points, width, color, alpha } => Draw::Stroke { points, width, color, alpha: alpha * reveal },
+        Draw::Text { area, text, font, pad, center, color, plate, alpha } => Draw::Text { area, text, font, pad, center, color, plate, alpha: alpha * reveal },
+    }
+}
+
+fn fit(m: &impl Measure, text: &str, font: f32, max_w: f32) -> (String, f32, f32) {
+    // Task names come from the model; keep them on one line even if they contain line breaks.
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let measure = |s: &str| {
+        let (w, h) = m.text(s, font, max_w + 1.0);
+        (w, h)
+    };
+    let (_, line_h) = measure("…");
+    let one_line = |w: f32, h: f32| w <= max_w && h <= line_h * 1.55;
+    let (w, h) = measure(&text);
+    if one_line(w, h) {
+        return (text.to_string(), w, h);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    let (mut best, mut best_w, mut best_h) = ("…".to_string(), max_w, 0.0);
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push('…');
+        let (w, h) = measure(&candidate);
+        if one_line(w, h) {
+            lo = mid;
+            (best, best_w, best_h) = (candidate, w, h);
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if best_h == 0.0 {
+        best_h = line_h;
+    }
+    (best, best_w, best_h)
+}
+
+fn wave_heights(kind: BarKind, phase: f32) -> [f32; 3] {
+    let t = phase * std::f32::consts::TAU;
+    let [a, b, c] = match kind {
+        BarKind::Listening => [
+            0.46 + 0.24 * (t * 1.8).sin(),
+            0.78 + 0.22 * (t * 2.3 + 0.9).sin(),
+            0.56 + 0.26 * (t * 2.0 + 2.0).sin(),
+        ],
+        BarKind::Transcribing => [
+            0.58 + 0.22 * (t * 2.8).sin(),
+            0.74 + 0.24 * (t * 3.2 + 1.1).sin(),
+            0.48 + 0.20 * (t * 2.5 + 2.2).sin(),
+        ],
+        BarKind::Working => [
+            0.38 + 0.16 * (t * 1.5).sin(),
+            0.72 + 0.24 * (t * 1.9 + 0.7).sin(),
+            0.44 + 0.16 * (t * 1.7 + 1.8).sin(),
+        ],
+        BarKind::Waiting => [0.34, 0.52 + 0.08 * (t * 1.1).sin(), 0.34],
+    };
+    [a.clamp(0.24, 1.0), b.clamp(0.24, 1.0), c.clamp(0.24, 1.0)]
+}
+
 /// How the bar looks with its top left corner at 0, 0: the pieces, its size, and which part of it is the stop button.
-fn pill(bar: &Bar, m: &impl Measure) -> (Vec<Draw>, P, Option<Rf>) {
+/// The size includes an eight-pixel shadow margin around the 46-pixel capsule.
+fn pill(bar: &Bar, phase: f32, reveal: f32, m: &impl Measure) -> (Vec<Draw>, P, Option<Rf>) {
     const STOP: &str = "停止";
     let k = bar.scale;
-    let (font, side, s) = (13.0 * k, 14.0 * k, 4.5 * k);
-    let ((tw, th), (sw, _)) = (m.text(&bar.text, font, 400.0 * k), m.text(STOP, font, 100.0 * k));
-    let h = (th + 12.0 * k).ceil();
-    // the text, a thin line, a small square and the word
-    let line = side + tw + 12.0 * k;
-    let word = line + 12.0 * k + 2.0 * s + 6.0 * k;
-    let w = if bar.stop { word + sw + side } else { side + tw + side }.ceil();
-    let plate = |r: Rf, color, alpha| Draw::Text { area: r, text: String::new(), font, pad: (0.0, h), center: false, color, plate: Some(color), alpha };
-    let text = |x: f32, w: f32, t: &str, color| Draw::Text { area: [x, (h - th) / 2.0, x + w, (h + th) / 2.0], text: t.into(), font, pad: (0.0, 0.0), center: true, color, plate: None, alpha: 1.0 };
+    let margin = 8.0 * k;
+    let ch = 46.0 * k;
+    let state = accent(bar.kind);
+    let stop_font = 12.0 * k;
+    let (sw, sh) = if bar.stop { m.text(STOP, stop_font, 80.0 * k) } else { (0.0, 0.0) };
+    let button_w = (33.0 * k + sw).ceil();
+    let title_font = 13.2 * k;
+    let caption_font = 9.5 * k;
+    let title_max = if bar.stop { 238.0 * k } else { 258.0 * k };
+    let (title, tw, th) = fit(m, &bar.text, title_font, title_max);
+    let titled = matches!(bar.kind, BarKind::Working | BarKind::Waiting) && !matches!(bar.text.as_str(), "执行中" | "等待用户操作");
+    let (caption, cw, cap_h) = if titled {
+        let (cw, ch_) = m.text(state_label(bar.kind), caption_font, 180.0 * k);
+        (Some(state_label(bar.kind).to_string()), cw, ch_)
+    } else {
+        (None, 0.0, 0.0)
+    };
+    let text_w = tw.max(cw);
+    let orb = 30.0 * k;
+    let left = 13.0 * k;
+    let orb_gap = 10.0 * k;
+    let right = 13.0 * k;
+    let stop_gap = 11.0 * k + k + 9.0 * k + button_w + 8.0 * k;
+    let cw_total = (left + orb + orb_gap + text_w + if bar.stop { stop_gap } else { right }).ceil();
+    let (w, h) = ((cw_total + 2.0 * margin).ceil(), (ch + 2.0 * margin).ceil());
+    let body = [margin, margin, margin + cw_total, margin + ch];
+    let radius = 23.0 * k;
+    let cx = body[0] + left + orb / 2.0;
+    let cy = body[1] + ch / 2.0;
+
     let mut out = vec![
-        // a light edge keeps it visible on something dark
-        plate([0.0, 0.0, w, h], Rgb(150, 150, 156), 0.5),
-        plate([k, k, w - k, h - k], Rgb(40, 42, 48), 1.0),
-        text(side, tw, &bar.text, if bar.stop { Rgb(190, 192, 198) } else { Rgb(255, 255, 255) }),
+        // Soft navy shadow and a faint state-coloured halo keep the capsule legible over both light and dark windows.
+        Draw::Rounded { rect: grow(body, 7.0 * k), radius: radius + 7.0 * k, color: NIGHT, alpha: 0.05 },
+        Draw::Rounded { rect: grow(body, 5.0 * k), radius: radius + 5.0 * k, color: NIGHT, alpha: 0.10 },
+        Draw::Rounded { rect: grow(body, 3.0 * k), radius: radius + 3.0 * k, color: NIGHT, alpha: 0.18 },
+        Draw::Rounded { rect: grow(body, 1.0 * k), radius: radius + k, color: state, alpha: 0.16 },
+        Draw::Rounded { rect: body, radius, color: MIDNIGHT, alpha: 0.985 },
+        Draw::Rounded { rect: grow(body, -1.5 * k), radius: radius - 1.5 * k, color: Rgb(20, 49, 79), alpha: 0.36 },
+        Draw::Rounded { rect: [body[0] + 15.0 * k, body[1] + 1.2 * k, body[2] - 15.0 * k, body[1] + 2.0 * k], radius: 0.4 * k, color: STARLIGHT, alpha: 0.14 },
+        Draw::Outline { rect: body, radius, ellipse: false, width: 1.15 * k, color: Rgb(217, 231, 250), alpha: 0.18 },
+        Draw::Outline { rect: grow(body, -1.25 * k), radius: radius - 1.25 * k, ellipse: false, width: 0.8 * k, color: state, alpha: 0.20 },
     ];
-    if bar.stop {
-        let (x, y) = (line + 12.0 * k + s, h / 2.0);
-        out.push(Draw::Fill { rect: [line, h * 0.28, line + k.max(1.0), h * 0.72], ellipse: false, color: Rgb(110, 112, 118), alpha: 1.0 });
-        out.push(Draw::Fill { rect: [x - s, y - s, x + s, y + s], ellipse: false, color: Rgb(255, 255, 255), alpha: 1.0 });
-        out.push(text(word, sw, STOP, Rgb(255, 255, 255)));
+
+    // The emblem is an aurora voice orb; its three bars respond to what the assistant is doing.
+    out.push(Draw::Outline { rect: [cx - 17.5 * k, cy - 17.5 * k, cx + 17.5 * k, cy + 17.5 * k], radius: 17.5 * k, ellipse: true, width: 2.0 * k, color: state, alpha: 0.17 });
+    out.push(Draw::Fill { rect: [cx - orb / 2.0, cy - orb / 2.0, cx + orb / 2.0, cy + orb / 2.0], ellipse: true, color: NIGHT, alpha: 0.86 });
+    out.push(Draw::Outline { rect: [cx - orb / 2.0, cy - orb / 2.0, cx + orb / 2.0, cy + orb / 2.0], radius: orb / 2.0, ellipse: true, width: 1.2 * k, color: state, alpha: 0.72 });
+    let bars = wave_heights(bar.kind, phase);
+    let bar_w = 2.5 * k;
+    for (i, height) in bars.into_iter().enumerate() {
+        let bx = cx + (i as f32 - 1.0) * 5.2 * k;
+        let bh = 14.0 * k * height;
+        out.push(Draw::Rounded {
+            rect: [bx - bar_w / 2.0, cy - bh / 2.0, bx + bar_w / 2.0, cy + bh / 2.0],
+            radius: bar_w / 2.0,
+            color: if i == 1 { STARLIGHT } else { state },
+            alpha: 0.96,
+        });
     }
-    (out, (w, h), bar.stop.then_some([line, 0.0, w, h]))
+
+    let text_x = body[0] + left + orb + orb_gap;
+    if let Some(caption) = caption {
+        let both = cap_h + 1.5 * k + th;
+        let top = cy - both / 2.0;
+        out.push(Draw::Text {
+            area: [text_x, top, text_x + cw, top + cap_h],
+            text: caption,
+            font: caption_font,
+            pad: (0.0, 0.0),
+            center: false,
+            color: state,
+            plate: None,
+            alpha: 0.94,
+        });
+        out.push(Draw::Text {
+            area: [text_x, top + cap_h + 1.5 * k, text_x + tw, top + both],
+            text: title,
+            font: title_font,
+            pad: (0.0, 0.0),
+            center: false,
+            color: STARLIGHT,
+            plate: None,
+            alpha: 1.0,
+        });
+    } else {
+        out.push(Draw::Text {
+            area: [text_x, cy - th / 2.0, text_x + tw, cy + th / 2.0],
+            text: title,
+            font: title_font,
+            pad: (0.0, 0.0),
+            center: false,
+            color: STARLIGHT,
+            plate: None,
+            alpha: 1.0,
+        });
+    }
+
+    // A moving sliver is a quiet progress cue for the two states that wait on something.
+    if matches!(bar.kind, BarKind::Transcribing | BarKind::Working) {
+        let track_x1 = if bar.stop { body[2] - stop_gap + 4.0 * k } else { body[2] - 14.0 * k };
+        let (x0, x1, y) = (body[0] + 16.0 * k, track_x1, body[3] - 5.0 * k);
+        let track = (x1 - x0).max(20.0 * k);
+        out.push(Draw::Rounded { rect: [x0, y, x0 + track, y + 2.0 * k], radius: k, color: STARLIGHT, alpha: 0.10 });
+        let seg = (track * 0.27).max(22.0 * k);
+        let cycle = if matches!(bar.kind, BarKind::Transcribing) { 1.7 } else { 2.3 };
+        let u = (phase / cycle).fract();
+        let glide = 0.5 - 0.5 * (u * std::f32::consts::TAU).cos();
+        let sx = x0 + (track - seg) * glide;
+        out.push(Draw::Rounded { rect: [sx, y, sx + seg, y + 2.0 * k], radius: k, color: state, alpha: 0.95 });
+    }
+
+    let button = if bar.stop {
+        let by0 = cy - 16.0 * k;
+        let by1 = cy + 16.0 * k;
+        let bx1 = body[2] - 8.0 * k;
+        let bx0 = bx1 - button_w;
+        let divider_x = bx0 - 10.0 * k;
+        out.push(Draw::Rounded { rect: [divider_x, body[1] + 13.0 * k, divider_x + k, body[3] - 13.0 * k], radius: 0.5 * k, color: STARLIGHT, alpha: 0.10 });
+        out.push(Draw::Rounded { rect: [bx0, by0, bx1, by1], radius: 12.0 * k, color: STARLIGHT, alpha: 0.075 });
+        out.push(Draw::Outline { rect: [bx0, by0, bx1, by1], radius: 12.0 * k, ellipse: false, width: k, color: STARLIGHT, alpha: 0.15 });
+        let stop_x = bx0 + 11.0 * k;
+        out.push(Draw::Rounded { rect: [stop_x - 3.5 * k, cy - 3.5 * k, stop_x + 3.5 * k, cy + 3.5 * k], radius: 1.5 * k, color: CORAL, alpha: 0.96 });
+        out.push(Draw::Text {
+            area: [stop_x + 10.0 * k, cy - sh / 2.0, stop_x + 10.0 * k + sw, cy + sh / 2.0],
+            text: STOP.into(),
+            font: stop_font,
+            pad: (0.0, 0.0),
+            center: false,
+            color: Rgb(255, 245, 247),
+            plate: None,
+            alpha: 1.0,
+        });
+        Some([bx0, body[1], bx1, body[3]])
+    } else {
+        None
+    };
+    (out.into_iter().map(|d| fade(d, reveal)).collect(), (w, h), button)
+}
+
+fn motion_allowed() -> bool {
+    let mut enabled = BOOL(1);
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut BOOL).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+            && enabled.as_bool()
+    }
+}
+
+struct ActivePill {
+    bar: Bar,
+    since: Instant,
+    /// Only the first appearance fades in; state changes update the live capsule in place.
+    reveal_since: Option<Instant>,
+    motion: bool,
+    last_frame: Instant,
 }
 
 /// The window with the bar at the top of the screen. It is only for the user, so without being left out of captures there is none.
 pub struct Pill {
     d2: D2,
     sheet: Sheet,
+    active: Option<ActivePill>,
 }
 
 impl Pill {
+    const REVEAL: std::time::Duration = std::time::Duration::from_millis(180);
+
     pub fn new() -> Result<Self> {
         let sheet = Sheet::new()?;
         unsafe { SetWindowDisplayAffinity(sheet.hwnd, WDA_EXCLUDEFROMCAPTURE)? };
-        Ok(Self { d2: D2::new()?, sheet })
+        Ok(Self { d2: D2::new()?, sheet, active: None })
+    }
+
+    fn reveal(&self) -> f32 {
+        let Some(active) = self.active.as_ref() else {
+            return 1.0;
+        };
+        if !active.motion {
+            return 1.0;
+        }
+        let Some(since) = active.reveal_since else {
+            return 1.0;
+        };
+        let t = since.elapsed().as_secs_f32() / Self::REVEAL.as_secs_f32();
+        let t = t.clamp(0.0, 1.0);
+        1.0 - (1.0 - t).powi(3)
+    }
+
+    fn paint(&mut self) -> Option<[i32; 4]> {
+        let active = self.active.as_ref()?;
+        let bar = active.bar.clone();
+        let phase = if active.motion { active.since.elapsed().as_secs_f32() } else { 0.0 };
+        let reveal = self.reveal();
+        let (draws, (w, h), stop) = pill(&bar, phase, reveal, &self.d2);
+        let [sx, sy, sw, _] = bar.screen;
+        let (x, y) = (sx as f32 + ((sw as f32 - w) / 2.0).round(), sy as f32);
+        let shift = |r: Rf| [r[0] + x, r[1] + y, r[2] + x, r[3] + y];
+        let draws: Vec<Draw> = draws.into_iter().map(|d| match d {
+            Draw::Fill { rect, ellipse, color, alpha } => Draw::Fill { rect: shift(rect), ellipse, color, alpha },
+            Draw::Rounded { rect, radius, color, alpha } => Draw::Rounded { rect: shift(rect), radius, color, alpha },
+            Draw::Outline { rect, radius, ellipse, width, color, alpha } => Draw::Outline { rect: shift(rect), radius, ellipse, width, color, alpha },
+            Draw::Stroke { points, width, color, alpha } => Draw::Stroke { points: points.into_iter().map(|p| (p.0 + x, p.1 + y)).collect(), width, color, alpha },
+            Draw::Text { area, text, font, pad, center, color, plate, alpha } => Draw::Text { area: shift(area), text, font, pad, center, color, plate, alpha },
+        }).collect();
+        if self.sheet.show(&mut self.d2, &draws, Some([x, y, x + w, y + h])).is_err() {
+            self.active = None;
+            self.sheet.hide();
+            return None;
+        }
+        if let Some(active) = &mut self.active {
+            active.last_frame = Instant::now();
+        }
+        stop.map(shift).map(|r| [r[0] as i32, r[1] as i32, r[2].ceil() as i32, r[3].ceil() as i32])
     }
 
     /// Show the bar, or nothing. Returns where its stop button is.
     pub fn put(&mut self, bar: Option<&Bar>) -> Option<[i32; 4]> {
         let Some(bar) = bar else {
+            self.active = None;
             self.sheet.hide();
             return None;
         };
-        let (draws, (w, h), stop) = pill(bar, &self.d2);
-        let [sx, sy, sw, _] = bar.screen;
-        let (x, y) = (sx as f32 + ((sw as f32 - w) / 2.0).round(), sy as f32 + (6.0 * bar.scale).round());
-        let shift = |r: Rf| [r[0] + x, r[1] + y, r[2] + x, r[3] + y];
-        let draws: Vec<Draw> = draws.into_iter().map(|d| match d {
-            Draw::Fill { rect, ellipse, color, alpha } => Draw::Fill { rect: shift(rect), ellipse, color, alpha },
-            Draw::Text { area, text, font, pad, center, color, plate, alpha } => Draw::Text { area: shift(area), text, font, pad, center, color, plate, alpha },
-            d => d,
-        }).collect();
-        if self.sheet.show(&mut self.d2, &draws, Some([x, y, x + w, y + h])).is_err() {
-            self.sheet.hide();
-            return None;
+        if self.active.as_ref().is_none_or(|a| a.bar != *bar) {
+            let now = Instant::now();
+            let first = self.active.is_none();
+            self.active = Some(ActivePill {
+                bar: bar.clone(),
+                since: now,
+                reveal_since: first.then_some(now),
+                motion: motion_allowed(),
+                last_frame: now,
+            });
         }
-        stop.map(shift).map(|r| [r[0] as i32, r[1] as i32, r[2].ceil() as i32, r[3].ceil() as i32])
+        self.paint()
+    }
+
+    /// Time until the next animation frame; None when the capsule can remain still.
+    pub fn frame_wait(&self) -> Option<std::time::Duration> {
+        let active = self.active.as_ref()?;
+        active.motion.then_some(match active.bar.kind {
+            // Waiting has no progress to show; a slow breath is enough.
+            BarKind::Waiting => std::time::Duration::from_millis(100),
+            BarKind::Listening | BarKind::Transcribing | BarKind::Working => std::time::Duration::from_millis(33),
+        })
+    }
+
+    pub fn tick(&mut self) {
+        let Some(interval) = self.frame_wait() else { return };
+        if self.active.as_ref().is_some_and(|a| a.last_frame.elapsed() >= interval) {
+            let _ = self.paint();
+        }
     }
 }
 
@@ -452,26 +781,64 @@ mod tests {
         }
     }
 
-    fn bar(text: &str, stop: bool, scale: f32) -> Bar {
-        Bar { text: text.into(), stop, screen: [0, 0, 1920, 1080], scale }
+    fn bar(text: &str, kind: BarKind, stop: bool, scale: f32) -> Bar {
+        Bar { text: text.into(), kind, stop, screen: [0, 0, 1920, 1080], scale }
     }
 
     #[test]
-    fn the_bar_is_small_and_has_a_button_when_there_is_something_to_stop() {
+    fn the_bar_has_distinct_states_and_a_clear_stop_target() {
         let mut d = D2::new().unwrap();
-        for (text, stop) in [("聆听中", false), ("执行中", true), ("比较三款显卡的价格", true)] {
-            let (draws, size, button) = pill(&bar(text, stop, 1.0), &d);
-            assert_eq!((button.is_some(), draws.len()), (stop, if stop { 6 } else { 3 }));
-            assert!(size.1 < 36.0 && size.0 < 280.0 && button.is_none_or(|b| b[2] <= size.0 && b[3] <= size.1 && b[2] - b[0] > 50.0), "{size:?} {button:?}");
+        let states = [
+            (BarKind::Listening, "聆听中", false),
+            (BarKind::Transcribing, "正在转写", false),
+            (BarKind::Working, "比较三款显卡的价格", true),
+            (BarKind::Waiting, "等待用户操作", true),
+        ];
+        for (kind, text, stop) in states {
+            let b = bar(text, kind, stop, 1.0);
+            let (draws, size, button) = pill(&b, 0.0, 1.0, &d);
+            assert!(draws.len() > 12, "the capsule is composed from layers, shadow, orb, signal, text and controls");
+            assert!((58.0..=64.0).contains(&size.1) && size.0 < 450.0, "{size:?}");
+            assert_eq!(button.is_some(), stop);
+            assert!(button.is_none_or(|b| b[2] <= size.0 && b[3] <= size.1 && b[2] - b[0] > 50.0 && b[3] - b[1] > 40.0), "{size:?} {button:?}");
+            let colors: Vec<Rgb> = draws.iter().filter_map(|d| match d {
+                Draw::Rounded { color, .. } | Draw::Outline { color, .. } => Some(*color),
+                _ => None,
+            }).collect();
+            assert!(colors.contains(&accent(kind)), "{kind:?} carries its state accent");
             if let Ok(dir) = std::env::var("AURALIS_PICTURES") {
-                let (draws, size, _) = pill(&bar(text, stop, 2.0), &d);
-                let (w, h) = (size.0 as usize + 40, size.1 as usize + 40);
-                let mut under = vec![200u8; w * h * 4];
-                d.layer(&draws, [0.0, 0.0, size.0, size.1]).unwrap().onto(&mut under, w as i32, (-20, -20));
-                under.as_chunks_mut::<4>().0.iter_mut().for_each(|p| *p = [p[2], p[1], p[0], 255]);
-                image::save_buffer(format!("{dir}/bar-{}.png", text.chars().count() + stop as usize), &under, w as u32, h as u32, image::ColorType::Rgba8).unwrap();
+                std::fs::create_dir_all(&dir).unwrap();
+                let (draws, size, _) = pill(&bar(text, kind, stop, 2.0), 0.3, 1.0, &d);
+                let layer = d.layer(&draws, [0.0, 0.0, size.0, size.1]).unwrap();
+                let rgba: Vec<u8> = layer.px.chunks(4).flat_map(|p| {
+                    let a = p[3] as u32;
+                    let straight = |v: u8| (v as u32 * 255 / a.max(1)).min(255) as u8;
+                    [straight(p[2]), straight(p[1]), straight(p[0]), p[3]]
+                }).collect();
+                let (w, h) = (layer.w as usize + 64, layer.h as usize + 64);
+                let mut page = vec![0u8; w * h * 4];
+                for y in 0..layer.h as usize {
+                    let src = &rgba[y * layer.w as usize * 4..][..layer.w as usize * 4];
+                    let start = ((y + 32) * w + 32) * 4;
+                    page[start..start + src.len()].copy_from_slice(src);
+                }
+                image::save_buffer(format!("{dir}/bar-{kind:?}.png"), &page, w as u32, h as u32, image::ColorType::Rgba8).unwrap();
             }
         }
+        let (_, long, _) = pill(&bar(&"比较三款显卡的价格".repeat(10), BarKind::Working, true, 1.0), 0.0, 1.0, &d);
+        let (_, longer, _) = pill(&bar(&"比较三款显卡的价格".repeat(20), BarKind::Working, true, 1.0), 0.0, 1.0, &d);
+        assert_eq!(long.0, longer.0, "long task names are truncated to a stable capsule width");
+        assert!(long.0 < 450.0);
+        let (draws, size, _) = pill(&bar(&format!("第一行\n{}", "第二行".repeat(80)), BarKind::Working, true, 1.0), 0.0, 1.0, &d);
+        let mut saw_ellipsis = false;
+        for draw in &draws {
+            if let Draw::Text { area, text, .. } = draw {
+                saw_ellipsis |= text.ends_with('…');
+                assert!(!text.contains('\n'), "the capsule text is kept on one line: {text:?}");
+                assert!(area[0] >= 4.0 && area[1] >= 4.0 && area[2] <= size.0 - 4.0 && area[3] <= size.1 - 4.0, "{area:?} in {size:?}");
+            }
+        }
+        assert!(saw_ellipsis, "an overlong task name is visibly shortened");
     }
 
     /// Runs on a desktop of its own, which is never shown, so nothing appears on the user's screen.
@@ -481,21 +848,23 @@ mod tests {
             let desk = CreateDesktopW(w!("auralis-bar-test"), None, None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, None).unwrap();
             SetThreadDesktop(desk).unwrap();
             let mut p = Pill::new().unwrap();
-            assert_eq!(p.put(Some(&bar("聆听中", false, 1.0))), None);
+            assert_eq!(p.put(Some(&bar("聆听中", BarKind::Listening, false, 1.0))), None);
+            assert!(p.active.as_ref().unwrap().reveal_since.is_some(), "the first appearance fades in");
             assert!(IsWindowVisible(p.sheet.hwnd).as_bool());
             let ex = GetWindowLongW(p.sheet.hwnd, GWL_EXSTYLE) as u32;
             assert!(ex & WS_EX_TRANSPARENT.0 != 0 && ex & WS_EX_NOACTIVATE.0 != 0);
             let mut a = 0;
             GetWindowDisplayAffinity(p.sheet.hwnd, &mut a).unwrap();
             assert_eq!(a, WDA_EXCLUDEFROMCAPTURE.0);
-            let b = p.put(Some(&bar("比较三款显卡", true, 1.5))).expect("a stop button");
+            let b = p.put(Some(&bar("比较三款显卡", BarKind::Working, true, 1.5))).expect("a stop button");
+            assert!(p.active.as_ref().unwrap().reveal_since.is_none(), "a state change updates the visible capsule without fading the whole thing again");
             let mut r = RECT::default();
             GetWindowRect(p.sheet.hwnd, &mut r).unwrap();
-            assert!((r.left + r.right - 1920).abs() <= 2 && r.top == 9 && r.bottom < 60, "in the middle of the upper edge: {r:?}");
+            assert!((r.left + r.right - 1920).abs() <= 2 && r.top == 0 && r.bottom < 100, "in the middle of the upper edge: {r:?}");
             assert!(b[0] > r.left && b[2] <= r.right && b[1] >= r.top && b[3] <= r.bottom, "{r:?} {b:?}");
             // on another screen
-            let second = p.put(Some(&Bar { screen: [-1280, 100, 1280, 720], ..bar("执行中", true, 1.0) })).unwrap();
-            assert!(second[2] < -500 && second[0] > -700 && second[1] == 106, "{second:?}");
+            let second = p.put(Some(&Bar { screen: [-1280, 100, 1280, 720], ..bar("执行中", BarKind::Working, true, 1.0) })).unwrap();
+            assert!(second[2] < -500 && second[0] > -700 && second[1] == 108, "{second:?}");
             assert_eq!(p.put(None), None);
             assert!(!IsWindowVisible(p.sheet.hwnd).as_bool());
         })

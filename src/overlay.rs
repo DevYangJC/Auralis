@@ -24,9 +24,19 @@ pub trait Pointer: Send + Sync {
 }
 
 /// What stands in the middle of the upper edge of a screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarKind {
+    Listening,
+    Transcribing,
+    Working,
+    Waiting,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bar {
     pub text: String,
+    /// What the assistant is doing; the status capsule uses it for colour and motion.
+    pub kind: BarKind,
     /// With a button that stops everything.
     pub stop: bool,
     /// The screen: x, y, width, height; and its scaling.
@@ -159,8 +169,10 @@ const LEAVING: Duration = Duration::from_millis(380);
 
 /// The arrow in a square of 1 by 1, its tip at 0, 0.
 const ARROW: [(f32, f32); 4] = [(0.0, 0.0), (0.94, 0.4), (0.53, 0.53), (0.4, 0.94)];
-/// One quiet color, dark with a light edge: the user's own pointer is the other way round.
-const FILL: [f32; 3] = [58.0, 48.0, 44.0]; // as B G R
+/// Midnight navy with a light edge: distinct from the user's white pointer.
+const FILL: [f32; 3] = [51.0, 28.0, 11.0]; // as B G R
+/// Aurora cyan for the click ripple, matching the Auralis emblem.
+const CLICK_CYAN: [f32; 3] = [255.0, 217.0, 56.0]; // as B G R
 
 /// Free space around the arrow for the ring of a click, as a part of its size.
 const AROUND: f32 = 0.7;
@@ -202,7 +214,7 @@ fn draw(size: f32, ripple: Option<f32>) -> Vec<u8> {
         let ring = ripple.map_or(0.0, |r| cover((p.0.hypot(p.1) - size * (0.15 + 0.5 * r)).abs() - line * 0.6) * (1.0 - r) * 0.7);
         for (c, v) in FILL.iter().enumerate() {
             let arrow = 255.0 * (edge - edge * fill) + v * fill;
-            px[c] = (arrow + v * ring * (1.0 - edge)).round() as u8;
+            px[c] = (arrow + CLICK_CYAN[c] * ring * (1.0 - edge)).round() as u8;
         }
         px[3] = (255.0 * (edge + ring * (1.0 - edge))).round() as u8;
     }
@@ -329,7 +341,16 @@ impl Leaving {
 fn serve(mut w: Window, mut pill: Option<Pill>, stop: StopButton, rest: Duration, rx: Receiver<Cmd>) {
     let (mut shown, mut busy, mut ripple, mut leaving) = (false, Instant::now(), None::<Instant>, None::<Leaving>);
     loop {
-        let wait = if ripple.is_some() || leaving.is_some() { 10 } else if shown { 100 } else { 400 };
+        let pill_wait = pill.as_ref().and_then(Pill::frame_wait).map(|wait| wait.as_millis().clamp(1, u128::from(u32::MAX)) as u64);
+        let wait = if ripple.is_some() || leaving.is_some() {
+            10
+        } else if let Some(wait) = pill_wait {
+            wait
+        } else if shown {
+            100
+        } else {
+            400
+        };
         let mut next = match rx.recv_timeout(Duration::from_millis(wait)) {
             Ok(c) => Some(c),
             Err(RecvTimeoutError::Timeout) => None,
@@ -357,6 +378,9 @@ fn serve(mut w: Window, mut pill: Option<Pill>, stop: StopButton, rest: Duration
                 }
             }
             next = rx.try_recv().ok();
+        }
+        if let Some(p) = &mut pill {
+            p.tick();
         }
         let mut m = MSG::default();
         while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -476,12 +500,15 @@ mod tests {
         let ((side, tip), p) = (sides(size), draw(size, None));
         let at = |x: f32, y: f32| p.as_chunks::<4>().0[(tip + y) as usize * side + (tip + x) as usize];
         let c = at(12.0, 12.0);
-        assert!(c[3] == 255 && c[..3].iter().max().unwrap() - c[..3].iter().min().unwrap() < 20, "solid, and without a loud color: {c:?}");
+        assert!(c[3] == 255 && c[0] > c[2] && c[..3].iter().max().unwrap() - c[..3].iter().min().unwrap() < 50, "solid midnight navy: {c:?}");
         assert!(at(-1.0, 3.0)[..3].iter().all(|&v| v > 100), "light edge");
         assert_eq!(at(-12.0, -12.0), [0; 4], "clear around it");
         assert!(sides(20.0).0 < 56, "small");
         assert!(p.as_chunks::<4>().0.iter().all(|c| c[..3].iter().all(|&v| v <= c[3])), "premultiplied");
         assert!(draw(size, Some(0.5)).as_chunks::<4>().0.iter().all(|c| c[..3].iter().all(|&v| v <= c[3])));
+        let ring = draw(size, Some(0.5));
+        let ripple_px = ring.as_chunks::<4>().0[(tip as usize + 16) * side + tip as usize];
+        assert!(ripple_px[3] > 20 && ripple_px[0] > ripple_px[1] && ripple_px[1] > ripple_px[2] && ripple_px[2] < 50, "the click ripple is Aurora cyan: {ripple_px:?}");
         if let Ok(dir) = std::env::var("AURALIS_PICTURES") {
             for (n, r) in [("rest", None), ("press", Some(0.15)), ("ripple", Some(0.6))] {
                 let mut c = draw(80.0, r);

@@ -831,6 +831,7 @@ async fn whoever_follows_is_shown_one_step_after_the_other() {
     r.answers(id, vec![label("t1", 520, 300, "点这里"), Action::Wait { on: WaitFor::Step }]);
     r.a.on_tick();
     assert_eq!(r.tag(), ("等待用户操作", true));
+    assert_eq!(r.a.bar.as_ref().map(|b| b.kind), Some(crate::overlay::BarKind::Waiting));
     assert_eq!(r.wait_for_question(), Some(REVIEW));
     let id = r.flight();
     r.answers(id, vec![Action::Done]);
@@ -2373,6 +2374,7 @@ async fn there_and_back(name: &str, cut: bool) -> Value {
     let did = r.until("the note", |r| r.a.task.steps.iter().any(|s| s.text.starts_with("take_note"))).await;
     assert_eq!(did, ["type_text(\"daybreak\")"]);
     assert_eq!(r.tag(), NAME, "it stays while the work goes on");
+    assert_eq!(r.a.bar.as_ref().map(|b| b.kind), Some(crate::overlay::BarKind::Working));
     // stopping needs no answer of the model
     r.a.on_heard("先别查这个", 0);
     r.a.on_tick();
@@ -2384,6 +2386,7 @@ async fn there_and_back(name: &str, cut: bool) -> Value {
         r.until("a simple task", |r| r.a.task.steps.iter().any(|s| s.text.starts_with("open_app"))).await
     };
     assert_eq!((did.last().map(String::as_str), r.tag()), (Some("open_app(\"记事本\")"), ("执行中", true)), "without a name");
+    assert_eq!(r.a.bar.as_ref().map(|b| b.kind), Some(crate::overlay::BarKind::Working));
     r.until("its end", |r| r.a.task.finished.is_some()).await;
     r.a.on_tick();
     assert_eq!(r.tag(), ("", false));

@@ -142,7 +142,7 @@ fn cursor(cfg: &config::Config) -> Result<()> {
         println!("{speed:?}");
         for d in &all {
             let (x, y, w, h) = (d.x, d.y, d.w as i32, d.h as i32);
-            let bar = |text: &str| overlay::Bar { text: text.into(), stop: true, screen: [x, y, w, h], scale: d.scale as f32 / 100.0 };
+            let bar = |text: &str| overlay::Bar { text: text.into(), kind: overlay::BarKind::Working, stop: true, screen: [x, y, w, h], scale: d.scale as f32 / 100.0 };
             o.bar(Some(bar(if speed == config::Speed::Fast { "比较显卡价格" } else { "执行中" })));
             let stops = [(x + w / 4, y + h / 3), (x + w * 3 / 4, y + h / 3), (x + w * 3 / 5, y + h * 3 / 4)];
             let mut from = overlay::way_in(stops[0], [x, y, x + w, y + h]);

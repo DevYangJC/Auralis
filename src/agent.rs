@@ -13,7 +13,7 @@ use crate::executor::{ANY_WINDOW, Basis, Job, Kind, Next, OTHER_WINDOW, OUT_OF_R
 use crate::annotate::{self, Cmd, Effect, How, Ink, Look, P, Place, Seen, Shape, Stay};
 use crate::ledger::{Hold, Ledger};
 use crate::level_meter::{Hint, Monitor, db};
-use crate::overlay::{Bar, Tip};
+use crate::overlay::{Bar, BarKind, Tip};
 use crate::{keys, say, ui};
 use crate::log::Log;
 use crate::frame_history::Pages;
@@ -988,20 +988,21 @@ impl Agent {
         let begun = self.acting.is_some() || self.name.is_some() || t.steps.iter().any(|s| s.flight > 0);
         let working = begun && t.engaged && t.finished.is_none() && (!t.resting || t.waiting.is_some() || t.step) && !self.halted && self.paused.is_none() && self.confirm.is_none();
         let text = match &self.name {
-            _ if self.recording() => return Some(self.at_the_top("聆听中", working)),
-            _ if self.listening() && !self.key_is_down() => return Some(self.at_the_top("正在转写", working)),
-            _ if !working && !self.whole() && self.greeted.elapsed() < GREETING => return Some(self.at_the_top("聆听中", false)),
+            _ if self.recording() => return Some(self.at_the_top("聆听中", BarKind::Listening, working)),
+            _ if self.listening() && !self.key_is_down() => return Some(self.at_the_top("正在转写", BarKind::Transcribing, working)),
+            _ if !working && !self.whole() && self.greeted.elapsed() < GREETING => return Some(self.at_the_top("聆听中", BarKind::Listening, false)),
             _ if !working => return None,
+            Some(n) if t.step => return Some(self.at_the_top(n, BarKind::Waiting, true)),
             Some(n) => n,
             None if t.step => "等待用户操作",
             None => "执行中",
         };
-        Some(self.at_the_top(text, true))
+        Some(self.at_the_top(text, if t.step { BarKind::Waiting } else { BarKind::Working }, true))
     }
 
-    fn at_the_top(&self, text: &str, stop: bool) -> Bar {
+    fn at_the_top(&self, text: &str, kind: BarKind, stop: bool) -> Bar {
         let d = self.view.displays().get(self.display).copied();
-        Bar { text: text.into(), stop, screen: d.map_or([0, 0, 1920, 1080], |d| [d.x, d.y, d.w as i32, d.h as i32]), scale: d.map_or(1.0, |d| d.scale as f32 / 100.0) }
+        Bar { text: text.into(), kind, stop, screen: d.map_or([0, 0, 1920, 1080], |d| [d.x, d.y, d.w as i32, d.h as i32]), scale: d.map_or(1.0, |d| d.scale as f32 / 100.0) }
     }
 
     fn show_bar(&mut self) {

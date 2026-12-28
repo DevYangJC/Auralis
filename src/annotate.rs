@@ -17,9 +17,9 @@ pub type Rf = [f32; 4];
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
-/// The same violet as the second pointer.
-pub const INK: Rgb = Rgb(124, 92, 255);
-pub const PLATE: Rgb = Rgb(36, 32, 56);
+/// The aurora violet and midnight navy from the Auralis emblem.
+pub const INK: Rgb = Rgb(139, 124, 255);
+pub const PLATE: Rgb = Rgb(11, 28, 51);
 const WHITE: Rgb = Rgb(255, 255, 255);
 const BLACK: Rgb = Rgb(20, 20, 24);
 
@@ -267,6 +267,8 @@ pub struct Mark {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Draw {
     Fill { rect: Rf, ellipse: bool, color: Rgb, alpha: f32 },
+    Rounded { rect: Rf, radius: f32, color: Rgb, alpha: f32 },
+    Outline { rect: Rf, radius: f32, ellipse: bool, width: f32, color: Rgb, alpha: f32 },
     Stroke { points: Vec<P>, width: f32, color: Rgb, alpha: f32 },
     Text { area: Rf, text: String, font: f32, pad: P, center: bool, color: Rgb, plate: Option<Rgb>, alpha: f32 },
 }
