@@ -22,6 +22,9 @@ clicked = "用户刚才自己动了手。看看做到哪一步了：还有下一
 # the content below the annotations changed
 lost = "你的标注下面的画面变了。对不上的挪一挪或者重新标，用不着的擦掉。都合适就 wait for=step。这一次只能画和写。"
 
+# the user had taken the mouse or typed, and has kept still since ([session] go_on_s)
+hands_off = "用户刚才自己动了鼠标或键盘，现在停手 {seconds} 秒了，没有说不要做。看新截图再定：只是碰了一下，就从现在的画面接着做；他已经替你做了的，不用再做；他改了主意，或者正在忙别的、你一动手就会打扰他，就 wait for=user。"
+
 # annotations left after the task ended
 tidy = "没有人说新的话。这一次只看你留在屏幕上的字：用户应该已经看过、也用不着了的，擦掉；还有用的留着。都要留就 wait for=user。"
 

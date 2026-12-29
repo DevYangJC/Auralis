@@ -77,6 +77,7 @@ max_settle_ms = 1500               # take the screenshot after this long even if
 ask_first = true                   # confirm irreversible steps (send, delete, pay)
 check_steps = 40                   # tell the model how long it has worked every n actions without user input; 0: never
 task_clear_s = 45                  # drop unnamed tasks after this many idle seconds
+go_on_s = 3.0                      # resume after takeover once input has stayed still this long; doubles on repeated takeovers; 0: wait for speech
 wait_screen_s = 600                # look again after waiting this long for the screen to change
 away_s = 1800                      # disconnect after this many seconds without speech or input; 0: never
 
