@@ -1594,6 +1594,129 @@ class DesktopEngineConfigTests(unittest.TestCase):
             self.assertIn('[session]\nask_first = false\n', configured)
             self.assertFalse((runtime / 'settings.toml').exists())
 
+    def runtime_optimization_environment(self):
+        return {
+            'AURALIS_ENGINE_PROVIDER': 'deepseek',
+            'AURALIS_ENGINE_PROTOCOL': 'deepseek',
+            'AURALIS_ENGINE_AUTH': 'api_key',
+            'AURALIS_ENGINE_MODEL': 'deepseek-flash',
+            'AURALIS_ENGINE_URL': 'https://api.deepseek.com',
+            'AURALIS_ENGINE_KEY_ENV': 'AURALIS_KEY_DEEPSEEK',
+            'AURALIS_ENGINE_PROXY_MODE': 'custom',
+            'AURALIS_ENGINE_PROXY_URL': 'http://127.0.0.1:7890',
+            'AURALIS_ENGINE_GO_ON_S': '5.5',
+            'AURALIS_ENGINE_FILM': '0',
+            'AURALIS_ENGINE_TWICE': '0',
+            'AURALIS_ENGINE_PLAIN_AFTER_MS': '2500',
+        }
+
+    def test_runtime_optimization_settings_are_written_to_the_session_copy(self):
+        source = (
+            '[app]\nproxy = ""\n'
+            '[model]\nprovider = "openai"\nfilm = true\n'
+            '[provider.deepseek]\n'
+            'model = "old-model"\ntwice = true\nplain_after_ms = 4000\n'
+        )
+        configured = self.generate_config(
+            source,
+            self.runtime_optimization_environment(),
+        )
+        self.assertIn('[app]\nproxy = "http://127.0.0.1:7890"\n', configured)
+        self.assertIn('film = false\n', configured)
+        self.assertIn('twice = false\n', configured)
+        self.assertIn('plain_after_ms = 2500\n', configured)
+        self.assertIn('[session]\ngo_on_s = 5.5\n', configured)
+        self.assertEqual(configured.count('[app]'), 1)
+        self.assertEqual(configured.count('[model]'), 1)
+        self.assertEqual(configured.count('[session]'), 1)
+        self.assertEqual(configured.count('[provider.deepseek]'), 1)
+        self.assertNotIn('twice = true', configured)
+        self.assertNotIn('plain_after_ms = 4000', configured)
+
+    def test_openai_profile_ignores_and_removes_deepseek_racing_fields(self):
+        environment = self.runtime_optimization_environment()
+        environment.update({
+            'AURALIS_ENGINE_PROVIDER': 'openai',
+            'AURALIS_ENGINE_PROTOCOL': 'openai',
+            'AURALIS_ENGINE_MODEL': 'gpt-test',
+            'AURALIS_ENGINE_URL': 'https://api.openai.com/v1',
+            'AURALIS_ENGINE_KEY_ENV': 'OPENAI_API_KEY',
+            'AURALIS_ENGINE_PROXY_MODE': 'direct',
+        })
+        environment.pop('AURALIS_ENGINE_PROXY_URL')
+        configured = self.generate_config(
+            '[model]\nprovider = "deepseek"\nfilm = true\n'
+            '[provider.openai]\nmodel = "old"\ntwice = true\nplain_after_ms = 4000\n'
+            '[app]\nproxy = ""\n[session]\ngo_on_s = 3.0\n',
+            environment,
+        )
+        self.assertIn('[app]\nproxy = "none"\n', configured)
+        self.assertIn('film = false\n', configured)
+        self.assertIn('[session]\ngo_on_s = 5.5\n', configured)
+        self.assertNotIn('twice', configured)
+        self.assertNotIn('plain_after_ms', configured)
+
+    def test_invalid_runtime_optimization_environment_never_replaces_previous_config(self):
+        base = self.runtime_optimization_environment()
+        variants = []
+        for key, value in [
+            ('AURALIS_ENGINE_PROXY_MODE', 'proxy'),
+            ('AURALIS_ENGINE_PROXY_MODE', ''),
+            ('AURALIS_ENGINE_PROXY_URL', ''),
+            ('AURALIS_ENGINE_PROXY_URL', 'socks5://127.0.0.1:1080'),
+            ('AURALIS_ENGINE_PROXY_URL', 'http://127.0.0.1:7890/path'),
+            ('AURALIS_ENGINE_PROXY_URL', 'http://user@127.0.0.1:7890'),
+            ('AURALIS_ENGINE_PROXY_URL', 'http://127.0.0.1:0'),
+            ('AURALIS_ENGINE_PROXY_URL', 'http://127.0.0.1:65536'),
+            ('AURALIS_ENGINE_GO_ON_S', 'nan'),
+            ('AURALIS_ENGINE_GO_ON_S', 'inf'),
+            ('AURALIS_ENGINE_GO_ON_S', '-0.1'),
+            ('AURALIS_ENGINE_GO_ON_S', '3600.1'),
+            ('AURALIS_ENGINE_GO_ON_S', 'later'),
+            ('AURALIS_ENGINE_FILM', 'true'),
+            ('AURALIS_ENGINE_FILM', '2'),
+            ('AURALIS_ENGINE_TWICE', 'yes'),
+            ('AURALIS_ENGINE_PLAIN_AFTER_MS', '250'),
+            ('AURALIS_ENGINE_PLAIN_AFTER_MS', '60001'),
+            ('AURALIS_ENGINE_PLAIN_AFTER_MS', '-1'),
+            ('AURALIS_ENGINE_PLAIN_AFTER_MS', 'later'),
+        ]:
+            variants.append({**base, key: value})
+        missing_mode = dict(base)
+        missing_mode.pop('AURALIS_ENGINE_PROXY_MODE')
+        variants.append(missing_mode)
+        missing_url = dict(base)
+        missing_url.pop('AURALIS_ENGINE_PROXY_URL')
+        variants.append(missing_url)
+        provider_keys = {
+            'AURALIS_ENGINE_PROVIDER',
+            'AURALIS_ENGINE_PROTOCOL',
+            'AURALIS_ENGINE_AUTH',
+            'AURALIS_ENGINE_MODEL',
+            'AURALIS_ENGINE_URL',
+            'AURALIS_ENGINE_KEY_ENV',
+        }
+        variants.append({key: value for key, value in base.items() if key not in provider_keys})
+
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = Path(folder)
+            (runtime / 'settings.toml').write_text(
+                '[model]\nprovider = "deepseek"\n',
+                encoding='utf-8',
+            )
+            config = runtime / 'desktop.engine.toml'
+            config.write_text('previous', encoding='utf-8')
+            for environment in variants:
+                with (
+                    self.subTest(environment=environment),
+                    mock.patch.object(continuous_listen, 'RUNTIME', runtime),
+                    mock.patch.object(continuous_listen, 'ROOT', runtime),
+                    mock.patch.dict(os.environ, environment, clear=True),
+                ):
+                    with self.assertRaises(ValueError):
+                        continuous_listen.engine_command()
+                    self.assertEqual(config.read_text(encoding='utf-8'), 'previous')
+
 
 class MainFlowTests(unittest.TestCase):
     def test_listener_delivers_once_without_logging_text_or_key(self):

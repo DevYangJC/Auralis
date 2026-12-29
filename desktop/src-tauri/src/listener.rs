@@ -188,6 +188,7 @@ fn start_locked(
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log));
     configure_profile_environment(&mut command, profile, &voice_key, profile_key.as_deref());
+    configure_optimization_environment(&mut command, settings);
 
     let mut session = child.session.lock().unwrap_or_else(|e| e.into_inner());
     session.generation = session.generation.wrapping_add(1);
@@ -232,6 +233,41 @@ fn configure_profile_environment(
     if let Some(key) = profile_key {
         command.env(&profile.api_key_env, key);
     }
+}
+
+fn configure_optimization_environment(
+    command: &mut Command,
+    settings: &crate::settings::SettingsFile,
+) {
+    for (name, value) in optimization_environment(settings) {
+        command.env(name, value);
+    }
+}
+
+fn optimization_environment(
+    settings: &crate::settings::SettingsFile,
+) -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "AURALIS_ENGINE_PROXY_MODE",
+            settings.proxy_mode.as_str().into(),
+        ),
+        ("AURALIS_ENGINE_PROXY_URL", settings.proxy_url.clone()),
+        ("AURALIS_ENGINE_GO_ON_S", settings.go_on_s.to_string()),
+        ("AURALIS_ENGINE_FILM", bool_flag(settings.film)),
+        (
+            "AURALIS_ENGINE_TWICE",
+            bool_flag(settings.deepseek_twice),
+        ),
+        (
+            "AURALIS_ENGINE_PLAIN_AFTER_MS",
+            settings.plain_after_ms.to_string(),
+        ),
+    ]
+}
+
+fn bool_flag(value: bool) -> String {
+    if value { "1" } else { "0" }.into()
 }
 
 pub fn stop(app: &tauri::AppHandle, paths: &Paths, child: &SharedChild) -> Result<Status> {
@@ -785,6 +821,35 @@ mod tests {
         assert!(command.get_envs().any(|(variable, value)| *variable
             == *chatgpt.api_key_env.as_str()
             && value.is_none()));
+    }
+
+    #[test]
+    fn optimization_settings_are_passed_to_the_listener_as_plain_environment_values() {
+        let mut settings = crate::settings::SettingsFile::default();
+        settings.proxy_mode = crate::settings::ProxyMode::Custom;
+        settings.proxy_url = "http://127.0.0.1:7890".into();
+        settings.go_on_s = 5.5;
+        settings.film = false;
+        settings.deepseek_twice = false;
+        settings.plain_after_ms = 1500;
+        let mut command = Command::new("unused.exe");
+        configure_optimization_environment(&mut command, &settings);
+        for (name, expected) in [
+            ("AURALIS_ENGINE_PROXY_MODE", "custom"),
+            ("AURALIS_ENGINE_PROXY_URL", "http://127.0.0.1:7890"),
+            ("AURALIS_ENGINE_GO_ON_S", "5.5"),
+            ("AURALIS_ENGINE_FILM", "0"),
+            ("AURALIS_ENGINE_TWICE", "0"),
+            ("AURALIS_ENGINE_PLAIN_AFTER_MS", "1500"),
+        ] {
+            let actual = command
+                .get_envs()
+                .find(|(variable, _)| *variable == name)
+                .and_then(|(_, value)| value)
+                .and_then(std::ffi::OsStr::to_str);
+            assert_eq!(actual, Some(expected));
+        }
+        assert_eq!(command.get_args().count(), 0);
     }
 
     #[test]

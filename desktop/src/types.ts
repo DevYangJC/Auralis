@@ -31,6 +31,7 @@ export type Status = {
 
 export type ProviderProtocol = "openai" | "deepseek";
 export type ProviderAuth = "apiKey" | "chatgpt";
+export type ProxyMode = "system" | "direct" | "custom";
 
 export type ProviderProfile = {
   id: string;
@@ -55,6 +56,12 @@ export type Settings = {
   autoStart: boolean;
   launchAtLogin: boolean;
   minimizeToTray: boolean;
+  proxyMode: ProxyMode;
+  proxyUrl: string;
+  goOnS: number;
+  film: boolean;
+  deepseekTwice: boolean;
+  plainAfterMs: number;
   hotkey: string;
   voiceKeySet: boolean;
   voiceKeyMasked: string;
@@ -69,6 +76,12 @@ export type SettingsUpdate = {
   autoStart: boolean;
   launchAtLogin: boolean;
   minimizeToTray: boolean;
+  proxyMode: ProxyMode;
+  proxyUrl: string;
+  goOnS: number;
+  film: boolean;
+  deepseekTwice: boolean;
+  plainAfterMs: number;
   voiceApiKey?: string | null;
 };
 

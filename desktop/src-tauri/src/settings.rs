@@ -13,6 +13,8 @@ pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6.1-terra";
 pub const OPENAI_URL: &str = "https://api.openai.com/v1";
 pub const DEEPSEEK_URL: &str = "https://api.deepseek.com";
 pub const DEEPSEEK_KEY_ENV: &str = "DEEPSEEK_API_KEY";
+pub const DEFAULT_GO_ON_S: f64 = 3.0;
+pub const DEFAULT_PLAIN_AFTER_MS: u64 = 4000;
 static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +65,41 @@ impl ProviderAuth {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProxyMode {
+    #[default]
+    System,
+    Direct,
+    Custom,
+}
+
+impl ProxyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Direct => "direct",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+fn default_proxy_mode() -> ProxyMode {
+    ProxyMode::System
+}
+
+fn default_go_on_s() -> f64 {
+    DEFAULT_GO_ON_S
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+fn default_plain_after_ms() -> u64 {
+    DEFAULT_PLAIN_AFTER_MS
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderProfile {
@@ -108,6 +145,12 @@ pub struct SettingsFile {
     pub auto_start: bool,
     pub launch_at_login: bool,
     pub minimize_to_tray: bool,
+    pub proxy_mode: ProxyMode,
+    pub proxy_url: String,
+    pub go_on_s: f64,
+    pub film: bool,
+    pub deepseek_twice: bool,
+    pub plain_after_ms: u64,
 }
 
 impl Default for SettingsFile {
@@ -129,6 +172,12 @@ impl Default for SettingsFile {
             auto_start: true,
             launch_at_login: false,
             minimize_to_tray: true,
+            proxy_mode: ProxyMode::System,
+            proxy_url: String::new(),
+            go_on_s: DEFAULT_GO_ON_S,
+            film: true,
+            deepseek_twice: true,
+            plain_after_ms: DEFAULT_PLAIN_AFTER_MS,
         }
     }
 }
@@ -144,6 +193,12 @@ pub struct SettingsView {
     pub auto_start: bool,
     pub launch_at_login: bool,
     pub minimize_to_tray: bool,
+    pub proxy_mode: ProxyMode,
+    pub proxy_url: String,
+    pub go_on_s: f64,
+    pub film: bool,
+    pub deepseek_twice: bool,
+    pub plain_after_ms: u64,
     pub hotkey: String,
     pub voice_key_set: bool,
     pub voice_key_masked: String,
@@ -160,6 +215,18 @@ pub struct SettingsUpdate {
     pub auto_start: bool,
     pub launch_at_login: bool,
     pub minimize_to_tray: bool,
+    #[serde(default = "default_proxy_mode")]
+    pub proxy_mode: ProxyMode,
+    #[serde(default)]
+    pub proxy_url: String,
+    #[serde(default = "default_go_on_s")]
+    pub go_on_s: f64,
+    #[serde(default = "default_enabled")]
+    pub film: bool,
+    #[serde(default = "default_enabled")]
+    pub deepseek_twice: bool,
+    #[serde(default = "default_plain_after_ms")]
+    pub plain_after_ms: u64,
     #[serde(default)]
     pub voice_api_key: Option<String>,
 }
@@ -270,7 +337,27 @@ fn normalize_file(mut file: SettingsFile) -> SettingsFile {
     };
     file.provider = provider;
     file.model = model;
+    normalize_runtime_tuning(&mut file);
     file
+}
+
+fn normalize_runtime_tuning(file: &mut SettingsFile) {
+    let proxy_url = file.proxy_url.trim();
+    if valid_single_line(proxy_url, 256) {
+        file.proxy_url = proxy_url.to_string();
+    } else {
+        file.proxy_url.clear();
+    }
+    if file.proxy_mode == ProxyMode::Custom && normalize_proxy_url(&file.proxy_url).is_err() {
+        file.proxy_mode = ProxyMode::System;
+        file.proxy_url.clear();
+    }
+    if !file.go_on_s.is_finite() || !(0.0..=3600.0).contains(&file.go_on_s) {
+        file.go_on_s = DEFAULT_GO_ON_S;
+    }
+    if file.plain_after_ms != 0 && !(500..=60_000).contains(&file.plain_after_ms) {
+        file.plain_after_ms = DEFAULT_PLAIN_AFTER_MS;
+    }
 }
 
 fn normalize_profile(profile: &mut ProviderProfile) {
@@ -343,6 +430,12 @@ pub fn view(paths: &Paths, file: &SettingsFile) -> SettingsView {
         auto_start: file.auto_start,
         launch_at_login: file.launch_at_login,
         minimize_to_tray: file.minimize_to_tray,
+        proxy_mode: file.proxy_mode,
+        proxy_url: file.proxy_url.clone(),
+        go_on_s: file.go_on_s,
+        film: file.film,
+        deepseek_twice: file.deepseek_twice,
+        plain_after_ms: file.plain_after_ms,
         hotkey: "voice".into(),
         voice_key_set: voice_key.is_some(),
         voice_key_masked: voice_key.as_deref().map(mask_key).unwrap_or_default(),
@@ -368,6 +461,12 @@ pub fn save_launcher(paths: &Paths, update: SettingsUpdate) -> Result<SettingsVi
     file.auto_start = update.auto_start;
     file.launch_at_login = update.launch_at_login;
     file.minimize_to_tray = update.minimize_to_tray;
+    file.proxy_mode = update.proxy_mode;
+    file.proxy_url = update.proxy_url.trim().to_string();
+    file.go_on_s = update.go_on_s;
+    file.film = update.film;
+    file.deepseek_twice = update.deepseek_twice;
+    file.plain_after_ms = update.plain_after_ms;
 
     if let Some(key) = update.voice_api_key.as_deref() {
         if key.trim().is_empty() {
@@ -394,7 +493,63 @@ fn validate_launcher(update: &SettingsUpdate) -> Result<()> {
     if !(0..=2000).contains(&update.pre_roll_ms) {
         bail!("前置缓冲需要在 0–2000 毫秒之间");
     }
+    if !update.go_on_s.is_finite() || !(0.0..=3600.0).contains(&update.go_on_s) {
+        bail!("接管后恢复等待需要在 0–3600 秒之间");
+    }
+    if update.plain_after_ms != 0 && !(500..=60_000).contains(&update.plain_after_ms) {
+        bail!("无推理回退延迟需要是 0，或 500–60000 毫秒");
+    }
+    if update.proxy_mode == ProxyMode::Custom {
+        normalize_proxy_url(&update.proxy_url)?;
+    }
     Ok(())
+}
+
+fn normalize_proxy_url(value: &str) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty()
+        || value.len() > 256
+        || value
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        bail!("请填写 HTTP 代理地址，例如 http://127.0.0.1:7890");
+    }
+    let host = value.strip_prefix("http://").unwrap_or(value);
+    if host.is_empty()
+        || (host == value
+            && host
+                .rsplit_once(':')
+                .and_then(|(_, port)| port.parse::<u16>().ok())
+                .is_none())
+    {
+        bail!("请填写 HTTP 代理地址，例如 http://127.0.0.1:7890");
+    }
+    if host
+        .strip_suffix('/')
+        .unwrap_or(host)
+        .contains(['/', '@', '?', '#', '\\'])
+    {
+        bail!("HTTP 代理地址不能包含用户名、密码、路径或查询参数");
+    }
+    let url = reqwest::Url::parse(&format!("http://{host}"))
+        .map_err(|_| anyhow::anyhow!("HTTP 代理地址格式不正确"))?;
+    if url.host().is_none() || url.port() == Some(0) {
+        bail!("HTTP 代理地址格式不正确");
+    }
+    Ok(value.to_string())
+}
+
+pub fn runtime_changed(previous: &SettingsFile, next: &SettingsFile) -> bool {
+    previous.endpoint_ms != next.endpoint_ms
+        || previous.threshold != next.threshold
+        || previous.pre_roll_ms != next.pre_roll_ms
+        || previous.proxy_mode != next.proxy_mode
+        || previous.proxy_url != next.proxy_url
+        || previous.go_on_s != next.go_on_s
+        || previous.film != next.film
+        || previous.deepseek_twice != next.deepseek_twice
+        || previous.plain_after_ms != next.plain_after_ms
 }
 
 pub fn save_profile(paths: &Paths, input: ProviderProfileInput) -> Result<SettingsView> {
@@ -1058,6 +1213,91 @@ mod tests {
     }
 
     #[test]
+    fn old_settings_get_safe_runtime_optimization_defaults() {
+        let paths = fixture();
+        fs::write(
+            &paths.settings_file,
+            r#"{"provider":"deepseek","model":"deepseek-flash","endpointMs":650,"threshold":450,"preRollMs":250,"autoStart":true,"launchAtLogin":false,"minimizeToTray":true}"#,
+        )
+        .unwrap();
+
+        let settings = load(&paths);
+        assert_eq!(settings.proxy_mode, ProxyMode::System);
+        assert_eq!(settings.proxy_url, "");
+        assert_eq!(settings.go_on_s, DEFAULT_GO_ON_S);
+        assert!(settings.film);
+        assert!(settings.deepseek_twice);
+        assert_eq!(settings.plain_after_ms, DEFAULT_PLAIN_AFTER_MS);
+        fs::remove_dir_all(paths.runtime).unwrap();
+    }
+
+    #[test]
+    fn runtime_optimization_settings_validate_and_persist_without_restarting_for_ui_only_changes() {
+        let paths = fixture();
+        let original = SettingsFile::default();
+        let mut update = SettingsUpdate {
+            endpoint_ms: 650,
+            threshold: 420,
+            pre_roll_ms: 250,
+            auto_start: true,
+            launch_at_login: false,
+            minimize_to_tray: true,
+            proxy_mode: ProxyMode::Custom,
+            proxy_url: "http://127.0.0.1:7890".into(),
+            go_on_s: 5.5,
+            film: false,
+            deepseek_twice: false,
+            plain_after_ms: 0,
+            voice_api_key: None,
+        };
+        let saved = save_launcher(&paths, update.clone()).unwrap();
+        assert_eq!(saved.proxy_mode, ProxyMode::Custom);
+        assert_eq!(saved.proxy_url, "http://127.0.0.1:7890");
+        assert_eq!(saved.go_on_s, 5.5);
+        assert!(!saved.film);
+        assert!(!saved.deepseek_twice);
+        assert_eq!(saved.plain_after_ms, 0);
+        let loaded = load(&paths);
+        assert!(runtime_changed(&original, &loaded));
+
+        let before = fs::read(&paths.settings_file).unwrap();
+        for (proxy_mode, proxy_url, go_on_s, plain_after_ms) in [
+            (ProxyMode::Custom, "", 3.0, 4000),
+            (ProxyMode::Custom, "socks5://127.0.0.1:1080", 3.0, 4000),
+            (
+                ProxyMode::Custom,
+                "http://user@127.0.0.1:7890",
+                3.0,
+                4000,
+            ),
+            (ProxyMode::System, "", f64::INFINITY, 4000),
+            (ProxyMode::System, "", 3.0, 250),
+        ] {
+            update.proxy_mode = proxy_mode;
+            update.proxy_url = proxy_url.into();
+            update.go_on_s = go_on_s;
+            update.plain_after_ms = plain_after_ms;
+            assert!(save_launcher(&paths, update.clone()).is_err());
+        }
+        assert_eq!(fs::read(&paths.settings_file).unwrap(), before);
+
+        update.proxy_mode = ProxyMode::System;
+        update.proxy_url.clear();
+        update.go_on_s = DEFAULT_GO_ON_S;
+        update.film = true;
+        update.deepseek_twice = true;
+        update.plain_after_ms = DEFAULT_PLAIN_AFTER_MS;
+        let baseline = save_launcher(&paths, update.clone()).unwrap();
+        assert!(baseline.auto_start);
+        let before_ui = load(&paths);
+        update.auto_start = false;
+        let ui_only = save_launcher(&paths, update).unwrap();
+        assert!(!ui_only.auto_start);
+        assert!(!runtime_changed(&before_ui, &load(&paths)));
+        fs::remove_dir_all(paths.runtime).unwrap();
+    }
+
+    #[test]
     fn legacy_settings_with_a_utf8_bom_can_be_loaded_and_updated() {
         let paths = fixture();
         fs::write(
@@ -1128,6 +1368,12 @@ mod tests {
                 auto_start: true,
                 launch_at_login: false,
                 minimize_to_tray: true,
+                proxy_mode: ProxyMode::System,
+                proxy_url: String::new(),
+                go_on_s: DEFAULT_GO_ON_S,
+                film: true,
+                deepseek_twice: true,
+                plain_after_ms: DEFAULT_PLAIN_AFTER_MS,
                 voice_api_key: None,
             },
         )

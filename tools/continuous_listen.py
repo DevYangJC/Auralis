@@ -1154,6 +1154,14 @@ _DEFAULT_PROVIDER_KEYS = {
     'deepseek': 'DEEPSEEK_API_KEY',
 }
 _OPENAI_URL = 'https://api.openai.com/v1'
+_OPTIMIZATION_ENV_KEYS = (
+    'AURALIS_ENGINE_PROXY_MODE',
+    'AURALIS_ENGINE_PROXY_URL',
+    'AURALIS_ENGINE_GO_ON_S',
+    'AURALIS_ENGINE_FILM',
+    'AURALIS_ENGINE_TWICE',
+    'AURALIS_ENGINE_PLAIN_AFTER_MS',
+)
 
 
 def _engine_profile_from_env():
@@ -1265,6 +1273,116 @@ def _engine_profile_from_env():
 
 def _unsafe_text_character(character):
     return unicodedata.category(character) in {'Cc', 'Cf', 'Cs'}
+
+
+def _validate_proxy_setting(value):
+    value = value.strip()
+    if (
+        not value
+        or len(value) > 256
+        or any(
+            character.isspace() or _unsafe_text_character(character)
+            for character in value
+        )
+    ):
+        raise ValueError(
+            'AURALIS_ENGINE_PROXY_URL must be an HTTP proxy such as '
+            'http://127.0.0.1:7890'
+        )
+    host = value.removeprefix('http://')
+    if not host:
+        raise ValueError(
+            'AURALIS_ENGINE_PROXY_URL must be an HTTP proxy such as '
+            'http://127.0.0.1:7890'
+        )
+    if host == value:
+        try:
+            port = int(value.rsplit(':', 1)[1])
+        except (IndexError, ValueError):
+            raise ValueError(
+                'AURALIS_ENGINE_PROXY_URL must include an HTTP proxy port'
+            ) from None
+        if not 0 <= port <= 65535:
+            raise ValueError('AURALIS_ENGINE_PROXY_URL has an invalid port')
+    trimmed_host = host[:-1] if host.endswith('/') else host
+    if any(character in trimmed_host for character in '/@?#\\'):
+        raise ValueError(
+            'AURALIS_ENGINE_PROXY_URL cannot include credentials, a path, '
+            'a query, or a fragment'
+        )
+    try:
+        parsed = urlsplit('http://' + host)
+        parsed_port = parsed.port
+    except ValueError:
+        raise ValueError(
+            'AURALIS_ENGINE_PROXY_URL must be a valid HTTP proxy address'
+        ) from None
+    if (
+        parsed.scheme != 'http'
+        or not parsed.hostname
+        or parsed_port == 0
+    ):
+        raise ValueError(
+            'AURALIS_ENGINE_PROXY_URL must be a valid HTTP proxy address'
+        )
+    return value
+
+
+def _boolean_from_env(name):
+    value = os.environ[name]
+    if value not in {'0', '1'}:
+        raise ValueError(f'{name} must be "0" or "1"')
+    return value == '1'
+
+
+def _optimization_from_env():
+    env = os.environ
+    present = [name for name in _OPTIMIZATION_ENV_KEYS if name in env]
+    if not present:
+        return {}
+    if 'AURALIS_ENGINE_PROXY_MODE' not in env:
+        raise ValueError('AURALIS_ENGINE_PROXY_MODE is required')
+    mode = env['AURALIS_ENGINE_PROXY_MODE']
+    if mode not in {'system', 'direct', 'custom'}:
+        raise ValueError(
+            'AURALIS_ENGINE_PROXY_MODE must be "system", "direct", or "custom"'
+        )
+    optimization = {}
+    if mode == 'system':
+        optimization['proxy'] = ''
+    elif mode == 'direct':
+        optimization['proxy'] = 'none'
+    else:
+        optimization['proxy'] = _validate_proxy_setting(
+            env.get('AURALIS_ENGINE_PROXY_URL', '')
+        )
+    if 'AURALIS_ENGINE_GO_ON_S' in env:
+        try:
+            go_on_s = float(env['AURALIS_ENGINE_GO_ON_S'])
+        except ValueError:
+            raise ValueError('AURALIS_ENGINE_GO_ON_S must be a number') from None
+        if not math.isfinite(go_on_s) or not 0.0 <= go_on_s <= 3600.0:
+            raise ValueError(
+                'AURALIS_ENGINE_GO_ON_S must be between 0 and 3600 seconds'
+            )
+        optimization['go_on_s'] = go_on_s
+    if 'AURALIS_ENGINE_FILM' in env:
+        optimization['film'] = _boolean_from_env('AURALIS_ENGINE_FILM')
+    if 'AURALIS_ENGINE_TWICE' in env:
+        optimization['twice'] = _boolean_from_env('AURALIS_ENGINE_TWICE')
+    if 'AURALIS_ENGINE_PLAIN_AFTER_MS' in env:
+        value = env['AURALIS_ENGINE_PLAIN_AFTER_MS']
+        if not value.isascii() or not value.isdigit():
+            raise ValueError(
+                'AURALIS_ENGINE_PLAIN_AFTER_MS must be an integer number of milliseconds'
+            )
+        plain_after_ms = int(value)
+        if plain_after_ms != 0 and not 500 <= plain_after_ms <= 60000:
+            raise ValueError(
+                'AURALIS_ENGINE_PLAIN_AFTER_MS must be 0 or 500-60000'
+            )
+        optimization['plain_after_ms'] = plain_after_ms
+    return optimization
 
 
 _TOML_KEY_TOKEN = r'''(?:[A-Za-z0-9_-]+|"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*')'''
@@ -1390,7 +1508,57 @@ def _replace_model_provider(lines, provider):
     return lines[:start] + body + lines[end:]
 
 
-def _replace_provider_section(lines, profile):
+def _toml_literal(value):
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError('TOML number must be finite')
+        return repr(value)
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _toml_table_name_text(table_name):
+    return '[' + '.'.join(
+        token
+        if re.fullmatch(r'[A-Za-z0-9_-]+', token)
+        else json.dumps(token, ensure_ascii=False)
+        for token in table_name
+    ) + ']\n'
+
+
+def _replace_table_values(lines, table_name, values):
+    replacements = {
+        key: f'{key} = {_toml_literal(value)}\n'
+        for key, value in values.items()
+    }
+    start, end = _table_bounds(lines, table_name)
+    if start is None:
+        prefix = list(lines)
+        if prefix and not prefix[-1].endswith('\n'):
+            prefix = prefix[:-1] + [prefix[-1] + '\n']
+        block = ['\n'] if prefix else []
+        block.append(_toml_table_name_text(table_name))
+        block.extend(replacements.values())
+        return prefix + block
+
+    remaining = dict(replacements)
+    body = []
+    for line in lines[start:end]:
+        key = _toml_key(line)
+        if key in replacements:
+            if key in remaining:
+                body.append(remaining.pop(key))
+            continue
+        body.append(line if line.endswith('\n') else line + '\n')
+    body.extend(remaining.values())
+    return lines[:start] + body + lines[end:]
+
+
+def _replace_provider_section(lines, profile, overrides=None):
+    overrides = overrides or {}
     table_name = ('provider', profile['provider'])
     start, end = _table_bounds(lines, table_name)
     controlled = {
@@ -1405,6 +1573,8 @@ def _replace_provider_section(lines, profile):
     incompatible = {'tier'} if profile['protocol'] == 'deepseek' else {
         'show_press',
         'halves',
+        'twice',
+        'plain_after_ms',
     }
     values = {
         'api': profile['protocol'],
@@ -1415,6 +1585,11 @@ def _replace_provider_section(lines, profile):
         'live': '',
         'transcribe': 'deepseek',
     }
+    if profile['protocol'] == 'deepseek':
+        for name in ('twice', 'plain_after_ms'):
+            if name in overrides:
+                controlled.add(name)
+                values[name] = overrides[name]
     if start is None:
         if profile['provider'] in _DEFAULT_PROVIDER_URLS:
             header = f'[provider.{profile["provider"]}]\n'
@@ -1458,8 +1633,9 @@ def _replace_provider_section(lines, profile):
     return lines[:start] + body + lines[end:]
 
 
-def _desktop_engine_config(profile):
+def _desktop_engine_config(profile, optimization=None):
     """Make a session copy; never overwrite the user's engine settings."""
+    optimization = optimization or {}
     candidates = (
         RUNTIME / 'settings.toml',
         RUNTIME / 'defaults' / 'settings.toml',
@@ -1470,8 +1646,31 @@ def _desktop_engine_config(profile):
         raise RuntimeError('Cannot find the engine defaults for the desktop session')
     text = source.read_text(encoding='utf-8-sig')
     lines = _toml_statements(text)
-    lines = _replace_provider_section(lines, profile)
+    provider_overrides = {}
+    if profile['protocol'] == 'deepseek':
+        for name in ('twice', 'plain_after_ms'):
+            if name in optimization:
+                provider_overrides[name] = optimization[name]
+    lines = _replace_provider_section(lines, profile, provider_overrides)
     lines = _replace_model_provider(lines, profile['provider'])
+    if 'film' in optimization:
+        lines = _replace_table_values(
+            lines,
+            ('model',),
+            {'film': optimization['film']},
+        )
+    if 'go_on_s' in optimization:
+        lines = _replace_table_values(
+            lines,
+            ('session',),
+            {'go_on_s': optimization['go_on_s']},
+        )
+    if 'proxy' in optimization:
+        lines = _replace_table_values(
+            lines,
+            ('app',),
+            {'proxy': optimization['proxy']},
+        )
     result = ''.join(lines)
     # The engine validates the resulting TOML before executing anything.
     config = RUNTIME / 'desktop.engine.toml'
@@ -1484,10 +1683,17 @@ def _desktop_engine_config(profile):
 
 def engine_command():
     profile = _engine_profile_from_env()
+    optimization = _optimization_from_env()
+    if optimization and profile is None:
+        raise ValueError(
+            'AURALIS_ENGINE_PROVIDER is required when optimization settings are set'
+        )
     provider = profile['provider'] if profile else 'deepseek'
     command = [str(ENGINE), 'run', '--start', '--execute', '--provider', provider]
     if profile is not None:
-        command.extend(['--config', str(_desktop_engine_config(profile))])
+        command.extend(
+            ['--config', str(_desktop_engine_config(profile, optimization))]
+        )
     return command
 
 
