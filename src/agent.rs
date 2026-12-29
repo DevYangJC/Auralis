@@ -968,6 +968,8 @@ pub struct Agent {
     #[cfg(test)]
     forced_foreground: Option<u64>,
     #[cfg(test)]
+    forced_hands: Option<bool>,
+    #[cfg(test)]
     forced_uia: Option<Arc<Snapshot>>,
     pub ink: Ink,
     /// Set while the answer in `acting` draws.
@@ -995,6 +997,8 @@ pub struct Agent {
     last_voice: Instant,
     /// When the user last touched the mouse or keyboard.
     touch: Instant,
+    /// An outside listener is recording or writing down speech; until that goes away, nobody knows what the user wants.
+    voice: Option<Instant>,
     reconnects: u32,
     /// Live is gone: when to connect again.
     reopen: Option<Instant>,
@@ -1095,6 +1099,8 @@ impl Agent {
             #[cfg(test)]
             forced_foreground: None,
             #[cfg(test)]
+            forced_hands: None,
+            #[cfg(test)]
             forced_uia: None,
             ink,
             marking: None,
@@ -1114,6 +1120,7 @@ impl Agent {
             deaf_until: now,
             last_voice: now,
             touch: now,
+            voice: None,
             reconnects: 0,
             reopen: None,
             tidy: (0, now),
@@ -1587,11 +1594,19 @@ impl Agent {
         self.touch.elapsed().min(hands)
     }
 
+    /// The user is pressing a button or modifier without producing new events.
+    fn hands_held(&self) -> bool {
+        // tests must not depend on what the user is doing meanwhile
+        #[cfg(test)]
+        if let Some(held) = self.forced_hands { return held; }
+        !self.opts.sim.is_some() && !cfg!(test) && crate::input::real_hands_held()
+    }
+
     /// The user has let go of mouse and keyboard without saying that it is over. Look at the result of their work and go on from there.
     fn hands_off(&mut self, quiet: Duration) {
         let still = self.paused.is_some() && self.pause().is_some_and(|p| self.untouched() >= p);
         // whoever is speaking may be saying that it is over
-        let speaks = !self.typing.is_empty() || self.listening() || quiet < Duration::from_millis(self.cfg.live.pause_ms);
+        let speaks = self.voice.is_some() || !self.typing.is_empty() || self.listening() || quiet < Duration::from_millis(self.cfg.live.pause_ms);
         let blocked = self.acting.is_some()
             || self.confirm.is_some()
             || self.task.finished.is_some()
@@ -1599,6 +1614,7 @@ impl Agent {
             || self.task.step
             || self.halted
             || self.stopped
+            || self.hands_held()
             || self.session.as_ref().is_none_or(|s| !s.up);
         if !still || speaks || blocked {
             return;
@@ -1607,8 +1623,10 @@ impl Agent {
         self.log.ev("resume", json!({"by": "itself", "taken": self.task.taken}));
         say!("▶ 继续");
         // an answer to a picture from before may do what the user has done by now
+        // a waiter and a quick answer from before the hand came back must not touch a screen nobody has seen again
+        self.screen_wait_seq = self.screen_wait_seq.wrapping_add(1);
         (self.dirty, self.look, self.held, self.put_off, self.task.again) = (false, None, None, None, None);
-        self.drop_flights(|f| !f.quick);
+        self.drop_flights(|_| true);
         self.ask(HANDS_OFF);
     }
 
@@ -3726,6 +3744,8 @@ impl Agent {
             }
             GuardEv::Takeover(touch) => {
                 self.touch = Instant::now();
+                // a picture asked for before the hand came back must not arrive as if it were news
+                self.screen_wait_seq = self.screen_wait_seq.wrapping_add(1);
                 let going = !self.task.steps.is_empty() && self.task.finished.is_none() && !self.task.resting;
                 // before the first step there is nothing to stop: the user may click where the command is meant to go
                 let busy = self.acting.is_some() && self.marking.is_none() || going;

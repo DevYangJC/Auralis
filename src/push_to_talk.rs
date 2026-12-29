@@ -208,6 +208,12 @@ impl Agent {
     pub(super) fn on_typed(&mut self, t: Typed) {
         match t {
             Typed::Sofar(s) => self.typing = s,
+            Typed::Voice(busy) => {
+                self.voice = busy.then(Instant::now);
+                if busy {
+                    self.last_voice = self.voice.unwrap_or_else(Instant::now);
+                }
+            },
             Typed::Line(words) => {
                 if self.session.is_none() {
                     self.open_session();

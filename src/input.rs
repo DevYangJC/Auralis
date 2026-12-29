@@ -120,6 +120,14 @@ pub fn real_untouched() -> Duration {
     }
 }
 
+/// A user may hold a button without generating another event; that still owns the mouse.
+pub fn real_hands_held() -> bool {
+    [
+        VK_LBUTTON.0, VK_RBUTTON.0, VK_MBUTTON.0,
+        CTRL, ALT, SHIFT, WIN,
+    ].iter().any(|&vk| unsafe { GetAsyncKeyState(vk as i32) } < 0)
+}
+
 pub fn real_foreground() -> u64 {
     unsafe { GetForegroundWindow().0 as u64 }
 }
