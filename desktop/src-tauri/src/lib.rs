@@ -228,13 +228,28 @@ async fn get_settings(state: State<'_, AppState>) -> Result<settings::SettingsVi
 
 #[tauri::command]
 async fn save_settings(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     update: settings::SettingsUpdate,
 ) -> Result<settings::SettingsView, String> {
-    let (paths, lock) = (state.paths.clone(), state.settings_lock.clone());
+    if state.exit_phase.load(Ordering::Acquire) != 0 {
+        return Err("Auralis 正在退出，请等待清理完成".into());
+    }
+    let (paths, child, lock) = (
+        state.paths.clone(),
+        state.child.clone(),
+        state.settings_lock.clone(),
+    );
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
-        settings::save_launcher(&paths, update).map_err(|error| error.to_string())
+        let previous = settings::load(&paths);
+        let saved = settings::save_launcher(&paths, update).map_err(|error| error.to_string())?;
+        let current = settings::load(&paths);
+        if settings::runtime_changed(&previous, &current) {
+            listener::restart_if_running(&app, &paths, &child, &current)
+                .map_err(|error| format!("设置已保存，但监听器重启失败：{error:#}"))?;
+        }
+        Ok(saved)
     })
     .await
     .map_err(|error| error.to_string())?

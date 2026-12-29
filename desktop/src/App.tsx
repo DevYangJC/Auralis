@@ -31,6 +31,7 @@ import type {
   ChatgptLoginStatus,
   ConnectionResult,
   LogEntry,
+  ProxyMode,
   ProviderProfile,
   ProviderProfileInput,
   RuntimeState,
@@ -46,6 +47,12 @@ const navItems: Array<{ id: View; label: string; icon: typeof MicIcon }> = [
   { id: "providers", label: "渠道", icon: ChannelsIcon },
   { id: "settings", label: "设置", icon: SettingsIcon },
   { id: "logs", label: "日志", icon: LogsIcon },
+];
+
+const proxyModes: Array<{ id: ProxyMode; label: string; detail: string }> = [
+  { id: "system", label: "跟随系统", detail: "复用 Windows 代理设置" },
+  { id: "direct", label: "直连", detail: "完全关闭网络代理" },
+  { id: "custom", label: "自定义", detail: "指定一台 HTTP 代理" },
 ];
 
 export default function App() {
@@ -173,12 +180,22 @@ export default function App() {
   }
 
   async function saveSettings(update: SettingsUpdate) {
+    const needsRestart = settings
+      ? runtimeSettingsChanged(settings, update)
+      : false;
+    const wasRunning =
+      status?.state === "listening" || status?.state === "starting";
     setBusy(true);
     setError(null);
     try {
       const next = await invoke<Settings>("save_settings", { update });
       setSettings(next);
-      setToast("设置已保存");
+      await refresh();
+      setToast(
+        needsRestart && wasRunning
+          ? "设置已保存，监听器已自动安全重启"
+          : "设置已保存",
+      );
     } catch (reason) {
       setError(String(reason));
       throw reason;
@@ -720,6 +737,12 @@ type SettingsDraft = {
   autoStart: boolean;
   launchAtLogin: boolean;
   minimizeToTray: boolean;
+  proxyMode: ProxyMode;
+  proxyUrl: string;
+  goOnS: number;
+  film: boolean;
+  deepseekTwice: boolean;
+  plainAfterMs: number;
   voiceApiKey: string;
 };
 
@@ -742,6 +765,12 @@ function SettingsView({
       autoStart: settings.autoStart,
       launchAtLogin: settings.launchAtLogin,
       minimizeToTray: settings.minimizeToTray,
+      proxyMode: settings.proxyMode,
+      proxyUrl: settings.proxyUrl,
+      goOnS: settings.goOnS,
+      film: settings.film,
+      deepseekTwice: settings.deepseekTwice,
+      plainAfterMs: settings.plainAfterMs,
       voiceApiKey: "",
     });
   }, [settings]);
@@ -851,7 +880,7 @@ function SettingsView({
                 <strong className="static-value">持续监听 · 自然停顿发送</strong>
               </div>
             </div>
-            <p className="field-hint">语音参数和 Key 保存后，重新启动监听即可生效。</p>
+            <p className="field-hint">运行中修改语音节奏会自动安全重启；更换 ASR Key 后请重新启动监听。</p>
           </section>
 
           <section className="form-section">
@@ -882,6 +911,108 @@ function SettingsView({
                 onChange={(value) => set("minimizeToTray", value)}
               />
             </div>
+          </section>
+
+          <section className="form-section form-section-optimization">
+            <div className="form-heading">
+              <span>03</span>
+              <div>
+                <h3>执行策略与网络</h3>
+                <p>在响应速度、稳定性和费用之间调到适合你的平衡。</p>
+              </div>
+            </div>
+
+            <div className="settings-subgroup">
+              <div className="subgroup-title">
+                <strong>网络代理</strong>
+                <span>操作模型、ChatGPT 授权与实时对话使用此路由；DeepSeek ASR 转写单独连接。</span>
+              </div>
+              <div className="proxy-choice" role="group" aria-label="网络代理模式">
+                {proxyModes.map(({ id, label, detail }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    className={`proxy-option ${draft.proxyMode === id ? "is-active" : ""}`}
+                    onClick={() => set("proxyMode", id)}
+                    aria-pressed={draft.proxyMode === id}
+                  >
+                    <span className="proxy-radio" aria-hidden="true" />
+                    <strong>{label}</strong>
+                    <em>{detail}</em>
+                  </button>
+                ))}
+              </div>
+              {draft.proxyMode === "custom" && (
+                <label className="field proxy-address">
+                  <span>HTTP 代理地址</span>
+                  <input
+                    value={draft.proxyUrl}
+                    placeholder="http://127.0.0.1:7890"
+                    onChange={(event) => set("proxyUrl", event.target.value)}
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                </label>
+              )}
+              <p className="field-hint">自定义模式只接受不含用户名、密码与路径的 HTTP 代理。</p>
+            </div>
+
+            <div className="settings-subgroup">
+              <div className="subgroup-title">
+                <strong>执行节奏与成本</strong>
+                <span>保存后立即应用到新会话，并持久保留这些偏好。</span>
+              </div>
+              <div className="field-grid">
+                <label className="field">
+                  <span>接管后自动恢复</span>
+                  <div className="input-unit">
+                    <input
+                      type="number"
+                      min={0}
+                      max={3600}
+                      step={0.5}
+                      value={draft.goOnS}
+                      onChange={(event) => set("goOnS", Number(event.target.value))}
+                    />
+                    <em>s</em>
+                  </div>
+                </label>
+                <label className="field">
+                  <span>无推理回退延迟</span>
+                  <div className="input-unit">
+                    <input
+                      type="number"
+                      min={0}
+                      max={60000}
+                      step={500}
+                      value={draft.plainAfterMs}
+                      onChange={(event) => set("plainAfterMs", Number(event.target.value))}
+                    />
+                    <em>ms</em>
+                  </div>
+                </label>
+              </div>
+              <p className="field-hint">
+                恢复间隔填 0 表示等待下一次语音；回退延迟填 500–60000，填 0 可关闭。
+              </p>
+              <div className="toggle-list optimization-toggles">
+                <Toggle
+                  label="内存画面回放"
+                  detail="保留约 20 秒画面变化供 watch 回看，只存内存、不写入磁盘"
+                  checked={draft.film}
+                  onChange={(value) => set("film", value)}
+                />
+                <Toggle
+                  label="DeepSeek 极速竞速"
+                  detail="同时发出两份截图请求，首个安全动作生效；费用约增至两倍"
+                  checked={draft.deepseekTwice}
+                  onChange={(value) => set("deepseekTwice", value)}
+                />
+              </div>
+            </div>
+            <p className="field-hint optimization-restart-note">
+              保存后，如果监听器正在运行且这些参数发生变化，会自动安全重启一次。
+            </p>
           </section>
         </div>
 
@@ -1096,4 +1227,18 @@ function authLabel(auth: ProviderProfile["auth"]) {
 
 function protocolLabel(protocol: ProviderProfile["protocol"]) {
   return protocol === "openai" ? "OpenAI 协议" : "DeepSeek 协议";
+}
+
+function runtimeSettingsChanged(settings: Settings, update: SettingsUpdate) {
+  return (
+    settings.endpointMs !== update.endpointMs ||
+    settings.threshold !== update.threshold ||
+    settings.preRollMs !== update.preRollMs ||
+    settings.proxyMode !== update.proxyMode ||
+    settings.proxyUrl !== update.proxyUrl.trim() ||
+    settings.goOnS !== update.goOnS ||
+    settings.film !== update.film ||
+    settings.deepseekTwice !== update.deepseekTwice ||
+    settings.plainAfterMs !== update.plainAfterMs
+  );
 }
