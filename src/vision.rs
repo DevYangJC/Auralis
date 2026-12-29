@@ -1,13 +1,15 @@
 //! Requests to the model: what is new and a screenshot in, streamed function calls out. They go on one from the other over the
 //! connection of `conversation.rs`. Without it every request stands for itself and brings along all that is known.
-use crate::action::{ACT, Action, aside, draws, ends_the_answer, fields, how_to_write, is_step, quick_tools, steps, tools};
+// The screen-replay/watch attachment support in this file is adapted from SayHand's MIT-licensed `src/vision.rs`
+// (Copyright (c) 2026 Lenfaa); see LICENSE-SAYHAND.txt.
+use crate::action::{ACT, WATCH, Action, aside, draws, ends_the_answer, fields, how_to_write, is_step, quick_tools, steps, tools};
 use crate::auth::Auth;
 use crate::config::{Api, Provider};
 use crate::frame::{FULL, Frame};
 use crate::ledger::{Hold, token_cost};
 use crate::conversation::{Answer, Line, ONCE, as_sent};
 use crate::prompts::{Case, Prompts};
-use crate::crops::{self, View};
+use crate::crops::{self, Strip, View};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use futures_util::StreamExt;
@@ -67,6 +69,8 @@ pub struct Ask {
     pub marks: (bool, bool),
     /// Parts of the screen that go along, enlarged.
     pub views: Vec<View>,
+    /// How a place has looked that the model wanted to watch.
+    pub film: Option<Strip>,
     /// Take the time to plan before answering.
     pub think: bool,
     /// The size of the picture.
@@ -76,9 +80,14 @@ pub struct Ask {
 }
 
 impl Ask {
+    /// How many pictures go with this question.
+    pub fn images(&self) -> usize {
+        self.frame.is_some() as usize + self.back.len() + self.views.len() + self.film.as_ref().is_some_and(|f| !f.px.is_empty()) as usize
+    }
+
     /// A question that only needs the words.
     pub fn quick(text: String, marks: (bool, bool)) -> Self {
-        Self { frame: None, back: vec![], text, marks, views: vec![], think: false, size: (1920, 1080), link: None }
+        Self { frame: None, back: vec![], text, marks, views: vec![], film: None, think: false, size: (1920, 1080), link: None }
     }
 }
 
@@ -228,6 +237,8 @@ struct Pictures {
     now: Option<Arc<EncodedImage>>,
     back: Vec<(i32, String)>,
     views: Vec<(View, Arc<EncodedImage>)>,
+    /// What it says, and the picture if there is one.
+    film: Option<(String, Option<String>)>,
 }
 
 /// Every request brings its own credentials.
@@ -415,7 +426,7 @@ impl Reader {
         let f = &all.closed;
         let n = |k: &str| f.get(k).and_then(Value::as_f64).map(|v| v.round() as i32);
         // for a mark, x and y say where to write, not where the pointer has to go
-        let presses = !draws(&c.name) && c.name != "look_closer" && (!lenient || is_step(&c.name));
+        let presses = !draws(&c.name) && !matches!(c.name.as_str(), "look_closer" | WATCH) && (!lenient || is_step(&c.name));
         if !c.aimed && presses && let (Some(x), Some(y)) = (n("x"), n("y")) {
             c.aimed = true;
             on(ModelEv::Aim { x, y });
@@ -553,6 +564,12 @@ impl Vision {
                 part
             }));
         }
+        if let Some((text, url)) = &see.film {
+            content.extend(picture(text.clone(), url.as_deref().unwrap_or("")).into_iter().take(1 + url.is_some() as usize).map(|mut part| {
+                part[ONCE] = json!(true);
+                part
+            }));
+        }
         // the whole screen comes last: on it the model says where to press
         if let Some(image) = &see.now {
             content.extend(picture(format!("Screen now, {}x{} pixels:", a.size.0, a.size.1), image.data_url.as_ref()));
@@ -576,7 +593,8 @@ impl Vision {
 
     async fn run(&self, mut a: Ask, hold: Hold, size: &mut (u32, u32), on: &mut impl FnMut((u32, u32), ModelEv)) -> Result<()> {
         let t0 = Instant::now();
-        let (quality, frame, back, views) = (self.quality, a.frame.clone(), std::mem::take(&mut a.back), std::mem::take(&mut a.views));
+        let (quality, frame, back, views, film) =
+            (self.quality, a.frame.clone(), std::mem::take(&mut a.back), std::mem::take(&mut a.views), std::mem::take(&mut a.film));
         let silent = if a.think || self.provider.ponders() { SILENT_THINKING } else { SILENT };
         *size = a.size;
         let whole = a.size;
@@ -594,10 +612,23 @@ impl Vision {
                     see.views.push((v, image));
                 }
             }
+            see.film = film
+                .map(|strip| {
+                    let picture = (!strip.px.is_empty()).then(|| strip.jpeg(quality).map(|jpeg| url(&jpeg))).transpose()?;
+                    anyhow::Ok((strip.text, picture))
+                })
+                .transpose()?;
             anyhow::Ok((see, used))
         })
         .await??;
-        let kb = see.now.iter().map(|image| image.data_url.len()).chain(see.views.iter().map(|v| v.1.data_url.len())).sum::<usize>() / 1024;
+        let kb = see
+            .now
+            .iter()
+            .map(|image| image.data_url.len())
+            .chain(see.views.iter().map(|v| v.1.data_url.len()))
+            .chain(see.film.iter().filter_map(|f| f.1.as_ref()).map(String::len))
+            .sum::<usize>()
+            / 1024;
         let encoded = t0.elapsed().as_millis() as u64;
         let mut body = self.body(&a, &see);
         if let Some(p) = self.auth.plan() {
@@ -714,6 +745,68 @@ mod tests {
     fn a_click_is_aimed_before_it_is_complete() {
         let out = read(&[("scroll", r#"{"x":10,"y":20,"direction":"down","notches":3}"#)], 4);
         assert_eq!(out, ["aim 10,20", "scroll(10, 20, down, 3)"]);
+    }
+
+    #[test]
+    fn watching_never_moves_the_pointer() {
+        let list = r#"{"steps":[{"do":"watch","x":0,"y":0,"to_x":10,"to_y":10},{"do":"click","x":10,"y":20}]}"#;
+        assert_eq!(read(&[(ACT, list)], 8), ["watch(0, 0 to 10, 10)", "aim 10,20", "click(10, 20)"]);
+    }
+
+    #[test]
+    fn a_watched_strip_is_an_ephemeral_attachment_before_the_current_screen() {
+        let vision = Vision {
+            http: client().unwrap(),
+            auth: Auth::Key(crate::key::Key::fake("test")),
+            provider: Provider::default(),
+            quality: 85,
+            prompts: Arc::default(),
+            case: Case::default(),
+            line: None,
+            cache: Default::default(),
+        };
+        let ask = Ask {
+            frame: Some(Arc::new(crate::frame::tests::flat(64, 36, 9))),
+            size: (64, 36),
+            film: Some(Strip { px: vec![1; 64 * 36 * 4], from: (64, 36), size: (64, 36), text: "recent changes".into(), looks: 2 }),
+            ..Ask::quick("what flashed?".into(), (false, false))
+        };
+        assert_eq!(ask.images(), 2);
+        let current = Arc::new(EncodedImage {
+            jpeg: Arc::new(vec![0xAA]),
+            data_url: Arc::from("data:image/jpeg;base64,AA=="),
+        });
+        let with_picture = Pictures {
+            now: Some(current.clone()),
+            film: Some(("recent changes".into(), Some("data:image/jpeg;base64,AA==".into()))),
+            ..Default::default()
+        };
+        let body = vision.body(&ask, &with_picture);
+        let content = body["input"][0]["content"].as_array().unwrap();
+        let at = |kind: &str| content.iter().position(|p| p["type"] == kind).unwrap();
+        let film_text = content.iter().position(|p| p["text"] == "recent changes").unwrap();
+        let film_image = at("input_image");
+        let current_text = content.iter().position(|p| p["text"] == "Screen now, 64x36 pixels:").unwrap();
+        assert!(film_text < film_image && film_image < current_text);
+        assert_eq!(content.iter().filter(|p| p["type"] == "input_image").count(), 2);
+        assert_eq!(content[film_image]["once"], true);
+        assert_eq!(content[film_text]["once"], true);
+        assert_eq!(content.last().unwrap()["type"], "input_image");
+        assert!(content.last().unwrap().get("once").is_none());
+
+        let words_only = Ask { film: Some(Strip { px: vec![], ..ask.film.clone().unwrap() }), ..ask };
+        assert_eq!(words_only.images(), 1);
+        let body = vision.body(
+            &words_only,
+            &Pictures {
+                now: Some(current),
+                film: Some(("nothing came and went".into(), None)),
+                ..Default::default()
+            },
+        );
+        let content = body["input"][0]["content"].as_array().unwrap();
+        assert_eq!(content.iter().filter(|p| p["type"] == "input_image").count(), 1);
+        assert!(content.iter().any(|p| p["text"] == "nothing came and went" && p["once"] == true));
     }
 
     #[test]

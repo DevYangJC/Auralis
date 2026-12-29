@@ -31,6 +31,7 @@ mod phrases;
 mod pointer_lease;
 mod prompts;
 mod proxy;
+mod replay;
 mod sim;
 mod track;
 mod transcriber;
@@ -331,6 +332,9 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args)
     let talk = matches!(hearing, Hearing::Held(Some(_))).then_some(talk);
     let whole = matches!(hearing, Hearing::Held(_));
     let store = Arc::new(frame::FrameStore::default());
+    if cfg.model.film {
+        store.film();
+    }
     let sim = sim_file.map(|f| sim::Sim::load(Path::new(&f), state.as_deref(), store.clone(), log.clone())).transpose()?;
     // the console this runs in is in front right now; it is never a reason to look at its display
     let view = Arc::new(match &sim {
@@ -347,7 +351,15 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args)
         config::Api::DeepSeek => conversation::Line::telling_all(&responses, auth.clone(), log.clone(), http.clone()),
     });
     let elevated = input::we_are_elevated() && sim.is_none();
-    let case = prompts::Case { screens, small: cfg.provider.small_height > 0, parts: cfg.provider.api == config::Api::DeepSeek, ask_first: cfg.session.ask_first, elevated, whole };
+    let case = prompts::Case {
+        screens,
+        small: cfg.provider.small_height > 0,
+        parts: cfg.provider.api == config::Api::DeepSeek,
+        ask_first: cfg.session.ask_first,
+        elevated,
+        whole,
+        film: cfg.model.film,
+    };
     let vision = Arc::new(vision::Vision { http, auth, provider: cfg.provider.clone(), quality: cfg.screen.jpeg_quality, prompts: Arc::new(prompts), case, line, cache: Default::default() });
     let generation = Arc::new(AtomicU64::new(1));
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -517,7 +529,15 @@ async fn main() -> Result<()> {
             }
         }
         "prompt" => {
-            let case = prompts::Case { screens: displays::list().len() > 1, small: cfg.provider.small_height > 0, parts: cfg.provider.api == config::Api::DeepSeek, ask_first: cfg.session.ask_first, elevated: input::we_are_elevated(), whole: cfg.duplex().is_none() };
+            let case = prompts::Case {
+                screens: displays::list().len() > 1,
+                small: cfg.provider.small_height > 0,
+                parts: cfg.provider.api == config::Api::DeepSeek,
+                ask_first: cfg.session.ask_first,
+                elevated: input::we_are_elevated(),
+                whole: cfg.duplex().is_none(),
+                film: cfg.model.film,
+            };
             println!("{:#}", vision::fixed_part(&prompts, case));
             Ok(())
         }

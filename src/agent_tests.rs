@@ -3632,3 +3632,102 @@ async fn a_clarifying_question_or_wait_does_not_silently_reset_the_scroll_guard(
     r.a.stop_task("用户结束");
     assert!(r.a.task.scrolls.warned().is_none(), "a new task starts with a clean guard");
 }
+
+// ---- a place that is watched ----
+
+fn with_a_box(v: u8) -> Frame {
+    let mut f = flat(1920, 1080, 200);
+    crate::frame::tests::paint(&mut f, crate::frame::Rect { x0: 600, y0: 300, x1: 700, y1: 360 }, v);
+    f
+}
+
+fn filming(name: &str) -> Rig {
+    let mut r = rig(name);
+    Arc::make_mut(&mut r.a.vision).case.film = true;
+    r.a.store.film();
+    r
+}
+
+fn film(r: &Rig) -> Option<crate::crops::Strip> {
+    r.a.film(&r.a.store.latest().unwrap(), (1920, 1080))
+}
+
+#[tokio::test]
+async fn watch_can_run_with_a_step_and_its_strip_comes_with_the_next_picture() {
+    let mut r = filming("film-ahead");
+    r.hear("点一下保存，看看它提示了什么", 0.9, 0.9);
+    r.a.flights.retain(|_, f| !f.quick);
+    let id = r.flight();
+    assert!(film(&r).is_none(), "nobody has asked to watch anything yet");
+    r.reply(id, Action::Watch { part: [560, 260, 760, 400] });
+    r.reply(id, Action::Click { x: 50, y: 50 });
+    assert_eq!(r.presses().last().map(String::as_str), Some("click(50, 50)"), "watch is no step of its own");
+    for v in [30, 200] {
+        std::thread::sleep(Duration::from_millis(150));
+        r.a.store.push(with_a_box(v));
+    }
+    let f = film(&r).unwrap();
+    assert_eq!(f.looks, 2, "{}", f.text);
+    // Where it will be need not be known: a whole-screen request is narrowed to the tile where the change happened.
+    let everywhere = r.a.filmed.as_mut().unwrap();
+    let place = std::mem::replace(&mut everywhere.part, [(0, 0), (1920, 1080)]);
+    assert_eq!(film(&r).unwrap().looks, 2);
+    r.a.filmed.as_mut().unwrap().part = place;
+    assert!(f.text.starts_with("The place you wanted to watch, (540, 240) to (780, 420): the 2 looks it has had, from left to right: 1) "), "{}", f.text);
+    assert!(f.jpeg(85).unwrap().len() > 500);
+    assert!(!r.a.task.steps.iter().any(|s| s.text.contains("watch")), "there is nothing to remember");
+}
+
+#[tokio::test]
+async fn watch_alone_finds_what_flashed_and_then_asks_for_the_next_picture() {
+    let mut r = filming("film-back");
+    r.hear("刚才闪过去的是什么", 0.9, 0.9);
+    r.a.flights.retain(|_, f| !f.quick);
+    let id = r.flight();
+    r.reply(id, Action::Watch { part: [560, 260, 760, 400] });
+    let f = film(&r).unwrap();
+    assert!(f.px.is_empty() && f.text.starts_with("In the part you wanted to watch nothing came and went during the last "), "{}", f.text);
+    // It was gone long before the picture the model has in front of it.
+    for v in [30, 200] {
+        std::thread::sleep(Duration::from_millis(200));
+        r.a.store.push(with_a_box(v));
+    }
+    r.reply(id, Action::Watch { part: [0, 0, 1920, 1080] });
+    let f = film(&r).unwrap();
+    assert_eq!(f.looks, 2, "{}", f.text);
+    assert!(f.text.starts_with("Where something came and went in the part you wanted to watch, (") && f.from.0 < 700, "only the place itself: {} {:?}", f.text, f.from);
+    // Something else far away, for which there is no room on the picture.
+    let mut two = with_a_box(30);
+    crate::frame::tests::paint(&mut two, crate::frame::Rect { x0: 1750, y0: 950, x1: 1800, y1: 980 }, 30);
+    for f in [two, with_a_box(200)] {
+        std::thread::sleep(Duration::from_millis(200));
+        r.a.store.push(f);
+    }
+    let f = film(&r).unwrap();
+    assert!(f.from.0 < 700 && f.text.contains("Something came and went here too, not shown: (1728, 896) to (1856, 1024). Only to look at"), "{}", f.text);
+    let calls = vec![("c1".to_string(), "watch".to_string())];
+    r.a.on_model(id, (1920, 1080), ModelEv::End { ms: 1, usage: json!({}), usd: 0.0, tier: "fast".into(), calls, tokens: 0, place: None });
+    assert_eq!(r.asked(), Some("next step"), "the next picture comes at once");
+    assert!(r.a.filmed.is_none(), "it went along once, and without a conversation nothing else would end it");
+
+    // A tool nobody has switched on does nothing.
+    let mut r = rig("film-off");
+    r.hear("刚才闪过去的是什么", 0.9, 0.9);
+    r.a.flights.retain(|_, f| !f.quick);
+    let id = r.flight();
+    r.reply(id, Action::Watch { part: [560, 260, 760, 400] });
+    assert!(r.a.filmed.is_none());
+}
+
+#[tokio::test]
+async fn watching_uses_the_original_screenshot_timing_and_desktop_coordinates() {
+    let mut r = filming("film-mapping");
+    r.hear("留意刚才这块的变化", 0.9, 0.9);
+    r.a.flights.retain(|_, f| !f.quick);
+    let id = r.flight();
+    // Half-size upload: model pixel coordinates map through the basis frame, not directly onto 1920x1080.
+    r.a.on_model(id, (960, 540), ModelEv::Call { action: Action::Watch { part: [280, 130, 380, 200] }, call: "w".into() });
+    let filmed = r.a.filmed.as_ref().unwrap();
+    assert_eq!(filmed.part, [(561, 261), (761, 401)], "desktop pixels are stored once");
+    assert_eq!(filmed.seen, r.a.flights[&id].basis.frame.at, "history starts at the screenshot the model saw");
+}
