@@ -1,6 +1,6 @@
 [package]
 name = "auralis-desktop"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.100"
 description = "Auralis desktop console for the voice-first Windows agent"
@@ -28,4 +28,4 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
 tokio = { version = "1", features = ["time", "sync", "rt-multi-thread", "macros"] }
 winreg = "0.55"
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell"] }

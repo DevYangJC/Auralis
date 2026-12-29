@@ -95,3 +95,10 @@ export type ConnectionResult = {
   message: string;
   latencyMs: number | null;
 };
+
+export type ChatgptLoginStatus = {
+  running: boolean;
+  targetProfileId: string | null;
+  activatedProfileId: string | null;
+  error: string | null;
+};

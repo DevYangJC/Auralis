@@ -59,6 +59,17 @@ pub fn current_status(paths: &Paths, child: &SharedChild) -> Status {
     snapshot(paths, &session)
 }
 
+pub fn is_running(child: &SharedChild) -> Result<bool> {
+    let mut session = child
+        .session
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    Ok(match session.process.as_mut() {
+        Some(process) => process.process.try_wait()?.is_none(),
+        None => false,
+    })
+}
+
 fn snapshot(paths: &Paths, session: &Session) -> Status {
     let active = session.process.as_ref().map(|process| ActiveSession {
         generation: session.generation,

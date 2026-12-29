@@ -11,12 +11,27 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{Manager, Runtime, State};
 
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatgptLoginStatus {
+    pub running: bool,
+    pub target_profile_id: Option<String>,
+    pub activated_profile_id: Option<String>,
+    pub error: Option<String>,
+    #[serde(skip)]
+    pub cancelled: bool,
+    #[serde(skip)]
+    pub generation: u64,
+}
+
 pub struct AppState {
     pub paths: paths::Paths,
     pub child: listener::SharedChild,
     /// 0: running, 1: asynchronous cleanup, 2: safe to leave the event loop.
     pub exit_phase: AtomicU8,
     pub settings_lock: Arc<Mutex<()>>,
+    pub login_status: Arc<Mutex<ChatgptLoginStatus>>,
+    pub login_pid: Arc<Mutex<Option<u32>>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -40,6 +55,8 @@ pub fn run() {
                 child: listener::new(),
                 exit_phase: AtomicU8::new(0),
                 settings_lock: Arc::new(Mutex::new(())),
+                login_status: Arc::new(Mutex::new(ChatgptLoginStatus::default())),
+                login_pid: Arc::new(Mutex::new(None)),
             };
             let auto_start = settings::load(&state.paths).auto_start;
             app.manage(state);
@@ -97,6 +114,9 @@ pub fn run() {
             activate_provider_profile,
             test_provider_profile,
             open_chatgpt_login,
+            get_chatgpt_login_status,
+            cancel_chatgpt_login,
+            open_provider_console,
             get_logs,
             open_runtime_dir,
             open_logs,
@@ -288,6 +308,7 @@ async fn activate_provider_profile(
         if previous.active_profile_id == id {
             return Ok(settings::view(&paths, &previous));
         }
+        ensure_switch_ready(&paths, &child)?;
         let next = settings::activate_profile(&paths, &id).map_err(|error| format!("{error:#}"))?;
         let current = settings::load(&paths);
         listener::restart_if_running(&app, &paths, &child, &current)
@@ -310,29 +331,282 @@ async fn test_provider_profile(
 }
 
 #[tauri::command]
-fn open_chatgpt_login(state: State<'_, AppState>, force_new: bool) -> Result<(), String> {
+fn get_chatgpt_login_status(state: State<'_, AppState>) -> ChatgptLoginStatus {
+    state
+        .login_status
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+#[tauri::command]
+fn open_chatgpt_login(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    force_new: bool,
+    activate_profile_id: Option<String>,
+) -> Result<ChatgptLoginStatus, String> {
+    if state.exit_phase.load(Ordering::Acquire) != 0 {
+        return Err("Auralis 正在退出，请等待清理完成".into());
+    }
     if !state.paths.engine.is_file() {
         return Err(format!(
             "找不到 Auralis 引擎：{}",
             state.paths.engine.display()
         ));
     }
+    if let Some(id) = activate_profile_id.as_deref() {
+        let settings = settings::load(&state.paths);
+        let profile = settings::find_profile(&settings, id)?;
+        if profile.auth != settings::ProviderAuth::Chatgpt {
+            return Err("只有 ChatGPT 订阅渠道可以通过浏览器授权".into());
+        }
+        if settings::credential_ready(&state.paths, profile) {
+            return Err("该渠道已有可用的 ChatGPT 订阅授权，可以直接切换".into());
+        }
+    }
+    let login_generation = {
+        let mut login = state
+            .login_status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if login.running {
+            return Err("ChatGPT 授权窗口已经打开，请先在浏览器完成授权".into());
+        }
+        login.generation = login.generation.wrapping_add(1);
+        let generation = login.generation;
+        *login = ChatgptLoginStatus {
+            running: true,
+            target_profile_id: activate_profile_id.clone(),
+            activated_profile_id: None,
+            error: None,
+            cancelled: false,
+            generation,
+        };
+        generation
+    };
+
+    let before_stamp = settings::chatgpt_credential_path()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .and_then(|metadata| metadata.modified().ok());
     let mut command = Command::new(&state.paths.engine);
     command.arg("login");
     if force_new {
         command.arg("--new");
     }
-    command.current_dir(&state.paths.runtime);
+    command
+        .current_dir(&state.paths.runtime)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        use windows::Win32::System::Threading::CREATE_NEW_CONSOLE;
-        command.creation_flags(CREATE_NEW_CONSOLE.0);
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+        command.creation_flags(CREATE_NO_WINDOW.0);
+    }
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let mut login = state
+                .login_status
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            login.running = false;
+            login.error = Some("无法启动 ChatGPT 登录，请稍后重试".into());
+            return Err(format!("无法启动 ChatGPT 登录：{error}"));
+        }
+    };
+    let child_pid = child.id();
+    *state
+        .login_pid
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(child_pid);
+    let started = state
+        .login_status
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let app = app.clone();
+    let paths = state.paths.clone();
+    let child_process = state.child.clone();
+    let settings_lock = state.settings_lock.clone();
+    let login_state = state.login_status.clone();
+    let login_pid = state.login_pid.clone();
+    std::thread::spawn(move || {
+        let output = child.wait_with_output();
+        {
+            let mut current_pid = login_pid
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if *current_pid == Some(child_pid) {
+                *current_pid = None;
+            }
+        }
+        let superseded = {
+            let login = login_state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            login.cancelled || login.generation != login_generation
+        };
+        if superseded {
+            return;
+        }
+        let after_stamp = settings::chatgpt_credential_path()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .and_then(|metadata| metadata.modified().ok());
+        let credential_changed = before_stamp != after_stamp;
+        let process_succeeded = output
+            .as_ref()
+            .is_ok_and(|result| result.status.success());
+        let authorized = settings::chatgpt_credential_ready()
+            && (process_succeeded || !force_new || credential_changed);
+        let mut activated_profile_id = None;
+        let error = if authorized {
+            if let Some(id) = activate_profile_id {
+                let _guard = settings_lock
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if let Err(error) = ensure_switch_ready(&paths, &child_process) {
+                    Some(format!("授权成功，但无法自动切换：{error}"))
+                } else {
+                    match settings::activate_profile(&paths, &id) {
+                        Ok(_) => {
+                            let current = settings::load(&paths);
+                            match listener::restart_if_running(
+                                &app,
+                                &paths,
+                                &child_process,
+                                &current,
+                            ) {
+                                Ok(_) => {
+                                    activated_profile_id = Some(id);
+                                    None
+                                }
+                                Err(error) => Some(format!("授权成功，但监听器重启失败：{error:#}")),
+                            }
+                        }
+                        Err(error) => Some(format!("授权成功，但切换渠道失败：{error:#}")),
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            Some(login_failure_message(&output))
+        };
+        let mut login = login_state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if login.generation != login_generation || login.cancelled {
+            return;
+        }
+        login.running = false;
+        login.activated_profile_id = activated_profile_id;
+        login.error = error;
+    });
+    Ok(started)
+}
+
+#[tauri::command]
+fn cancel_chatgpt_login(app: tauri::AppHandle) -> ChatgptLoginStatus {
+    cancel_login(&app)
+}
+
+fn cancel_login(app: &tauri::AppHandle) -> ChatgptLoginStatus {
+    let state = app.state::<AppState>();
+    let pid = state
+        .login_pid
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    let status = {
+        let mut login = state
+            .login_status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !login.running {
+            return login.clone();
+        }
+        login.running = false;
+        login.target_profile_id = None;
+        login.activated_profile_id = None;
+        login.error = None;
+        login.cancelled = true;
+        login.clone()
+    };
+    if let Some(pid) = pid {
+        let mut command = Command::new("taskkill");
+        command.args(["/PID", &pid.to_string(), "/F"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+            command.creation_flags(CREATE_NO_WINDOW.0);
+        }
+        let _ = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    status
+}
+
+fn login_failure_message(output: &Result<std::process::Output, std::io::Error>) -> String {
+    let text = output
+        .as_ref()
+        .ok()
+        .map(|result| String::from_utf8_lossy(&result.stderr))
+        .unwrap_or_default();
+    if text.contains("超时") {
+        "等待 ChatGPT 授权超时，请重新打开登录".into()
+    } else if text.contains("拒绝") {
+        "ChatGPT 授权被拒绝，请重试".into()
+    } else if text.contains("未授权") || text.contains("scope") {
+        "登录成功但未授权订阅访问，请重新登录并在网页上同意".into()
+    } else {
+        "ChatGPT 授权未完成，请重新打开登录并完成浏览器授权".into()
+    }
+}
+
+fn ensure_switch_ready(
+    paths: &paths::Paths,
+    child: &listener::SharedChild,
+) -> Result<(), String> {
+    if !listener::is_running(child).map_err(|error| format!("无法检查监听器状态：{error:#}"))? {
+        return Ok(());
+    }
+    if settings::read_env_key_named(&paths.env_file(), settings::DEEPSEEK_KEY_ENV).is_none() {
+        return Err("请先在设置页填写 DeepSeek ASR Key".into());
+    }
+    for required in [&paths.python, &paths.listener_script, &paths.engine] {
+        if !required.is_file() {
+            return Err(format!("找不到运行所需文件：{}", required.display()));
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_provider_console(protocol: String) -> Result<(), String> {
+    let url = match protocol.trim().to_ascii_lowercase().as_str() {
+        "openai" => "https://platform.openai.com/api-keys",
+        "deepseek" => "https://platform.deepseek.com/api_keys",
+        _ => return Err("该渠道没有内置的 Key 获取页面".into()),
+    };
+    let mut command = Command::new("rundll32");
+    command.args(["url.dll,FileProtocolHandler", url]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+        command.creation_flags(CREATE_NO_WINDOW.0);
     }
     command
         .spawn()
         .map(|_| ())
-        .map_err(|error| format!("无法启动 ChatGPT 登录：{error}"))
+        .map_err(|error| format!("无法打开浏览器：{error}"))
 }
 
 #[tauri::command]
@@ -566,6 +840,7 @@ pub fn request_quit(app: &tauri::AppHandle) {
     {
         return;
     }
+    let _ = cancel_login(app);
     listener::begin_shutdown(&state.child);
     let (app, paths, child) = (app.clone(), state.paths.clone(), state.child.clone());
     std::thread::spawn(move || {

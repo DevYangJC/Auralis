@@ -59,10 +59,10 @@ The always-on workflow launches Auralis with administrator rights, segments spee
 
 ### One-click Windows installer (recommended)
 
-Download `Auralis-Setup-0.2.2-x64.exe` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/DevYangJC/Auralis/releases). The installer includes the desktop console, Rust engine, and Python listener, so normal users do not need to install Python or Rust or start three processes by hand.
+Download `Auralis-Setup-0.2.3-x64.exe` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/DevYangJC/Auralis/releases). The installer includes the desktop console, Rust engine, and Python listener, so normal users do not need to install Python or Rust or start three processes by hand.
 
 ```powershell
-Get-FileHash .\Auralis-Setup-0.2.2-x64.exe -Algorithm SHA256
+Get-FileHash .\Auralis-Setup-0.2.3-x64.exe -Algorithm SHA256
 ```
 
 After checking the hash, run the installer, approve administrator access, and choose an installation folder. It installs for all users by default and creates desktop and Start Menu shortcuts. The first Auralis launch also requests UAC so it can operate elevated windows. If Windows shows SmartScreen because the installer is not Authenticode-signed yet, verify the SHA-256 above and choose **More info → Run anyway**.
@@ -80,6 +80,8 @@ Open **渠道 (Channels)** in the desktop console to manage:
 - connection testing, a masked credential status, and a clear **一键切换 (Switch)** action.
 
 The active channel is used for model requests. When the listener is running, saving the active channel or switching to another one safely restarts it and applies the generated session configuration. Credentials stay in the local runtime `.env` file with separate environment variables per channel; the UI and logs only receive masked values. ChatGPT credentials stay in the encrypted local engine store.
+
+Switching to an unauthorized **ChatGPT plan** channel opens the browser authorization flow and automatically activates the channel after a valid credential is saved. Cancelling the login leaves the previous channel and listener untouched. **OpenAI API** uses a separate key from the OpenAI Platform and does not use ChatGPT subscription OAuth; switching without one opens the key form and the official key console, then activates the channel after saving.
 
 Speech recognition in the always-on desktop workflow still uses **DeepSeek ASR** and needs `DEEPSEEK_API_KEY`. A ChatGPT subscription covers model requests only and does not replace the transcription key.
 
@@ -120,7 +122,7 @@ Then double-click **`start-auralis.cmd`**. Windows asks for administrator permis
 
 ### Runtime
 
-For normal users, download and run `Auralis-Setup-0.2.2-x64.exe` from [Releases](https://github.com/DevYangJC/Auralis/releases). The installer requests administrator access, supports a custom installation directory, and handles Microsoft Edge WebView2 Runtime through Tauri's standard installer behavior. Uninstall from Windows **Installed apps** or the installed `uninstall.exe`; upgrades and uninstall leave keys, settings, and logs under `%LOCALAPPDATA%\Auralis` and `%APPDATA%\com.auralis.desktop` intact.
+For normal users, download and run `Auralis-Setup-0.2.3-x64.exe` from [Releases](https://github.com/DevYangJC/Auralis/releases). The installer requests administrator access, supports a custom installation directory, and handles Microsoft Edge WebView2 Runtime through Tauri's standard installer behavior. Uninstall from Windows **Installed apps** or the installed `uninstall.exe`; upgrades and reinstall keep keys, settings, and logs under `%LOCALAPPDATA%\Auralis` and `%APPDATA%\com.auralis.desktop` so configured channels remain available. The installer contains only program resources and never packages the local `.env`, settings, or login credentials.
 
 Advanced users who only need the command-line engine can clone the repository and build `auralis.exe` using the toolchain instructions below. The executable is not code-signed, so Windows may show a warning on first launch.
 

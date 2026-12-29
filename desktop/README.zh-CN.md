@@ -4,10 +4,10 @@ Auralis Desktop 把多渠道模型管理、持续监听、语音设置、状态�
 
 ## 下载与安装
 
-从 [GitHub Releases](https://github.com/DevYangJC/Auralis/releases) 下载 `Auralis-Setup-0.2.2-x64.exe` 和 `SHA256SUMS.txt`，在 PowerShell 中核对 SHA-256 后运行安装器：
+从 [GitHub Releases](https://github.com/DevYangJC/Auralis/releases) 下载 `Auralis-Setup-0.2.3-x64.exe` 和 `SHA256SUMS.txt`，在 PowerShell 中核对 SHA-256 后运行安装器：
 
 ```powershell
-Get-FileHash .\Auralis-Setup-0.2.2-x64.exe -Algorithm SHA256
+Get-FileHash .\Auralis-Setup-0.2.3-x64.exe -Algorithm SHA256
 ```
 
 安装器要求管理员权限，默认按“所有用户”安装，并可选择目标目录。它自带 Rust 引擎、Python 3.12 监听运行时、WebView2 安装策略以及桌面和开始菜单快捷方式。首次启动应用时 Windows 还会请求 UAC。当前安装包未做 Authenticode 代码签名，SmartScreen 提示时请先核对哈希，再选择“更多信息 → 仍要运行”。
@@ -28,7 +28,9 @@ Get-FileHash .\Auralis-Setup-0.2.2-x64.exe -Algorithm SHA256
 - 点击 **一键切换** 设为当前渠道。监听器正在运行时，保存当前渠道或切换渠道会先安全停止旧进程，再按新配置重启一次；
 - 当前渠道与最后一个渠道受保护，不能误删；删除其他渠道时只移除它独占的本地 Key。
 
-ChatGPT 订阅渠道通过 **打开 ChatGPT 登录** 调用引擎的浏览器授权流程，凭据保存在 `%USERPROFILE%\.auralis\chatgpt.dat`，由 Windows DPAPI 保护。订阅只用于模型请求；桌面端持续语音仍需要独立的 DeepSeek ASR Key，并在 **设置 → 语音转写** 中管理。
+未授权的 ChatGPT 订阅渠道点击 **授权并切换** 后，会直接打开浏览器授权；桌面端验证加密会话确实包含可用的订阅授权后，自动保存并切换渠道。等待期间可以取消，原渠道与监听器保持不变。OpenAI API 使用独立的 Platform API Key，点击 **配置并切换** 会打开 Key 表单与官方控制台，保存后自动切换。
+
+ChatGPT 订阅凭据保存在 `%USERPROFILE%\.auralis\chatgpt.dat`，由 Windows DPAPI 保护。订阅只用于模型请求；桌面端持续语音仍需要独立的 DeepSeek ASR Key，并在 **设置 → 语音转写** 中管理。
 
 ## 桌面行为
 
@@ -37,6 +39,7 @@ ChatGPT 订阅渠道通过 **打开 ChatGPT 登录** 调用引擎的浏览器授
 - **自动启动**：可在设置里让 Auralis 启动后自动进入监听。
 - **登录自启**：写入当前用户的 Windows 登录项，登录后窗口收进托盘。
 - **关闭到托盘**：默认开启；关闭主窗口不会停止监听。
+- **固定标题栏**：标题栏固定在窗口上方，向下滚动内容后仍可拖动空白区或标题文字移动窗口。
 - **安全退出**：托盘退出、右上角电源按钮或未开启托盘驻留时的窗口关闭，都会先停止监听器。
 
 ## 开发

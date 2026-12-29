@@ -220,7 +220,7 @@ pub fn load(paths: &Paths) -> SettingsFile {
     let Some(text) = fs::read_to_string(&paths.settings_file).ok() else {
         return SettingsFile::default();
     };
-    let parsed = serde_json::from_str::<SettingsFile>(&text).unwrap_or_default();
+    let parsed = parse_settings(&text).unwrap_or_default();
     normalize_file(parsed)
 }
 
@@ -517,8 +517,20 @@ pub fn delete_profile(paths: &Paths, id: &str) -> Result<SettingsView> {
 pub fn activate_profile(paths: &Paths, id: &str) -> Result<SettingsView> {
     require_profile_id(id)?;
     let mut file = normalize_file(load_for_update(paths)?);
-    if !file.profiles.iter().any(|profile| profile.id == id) {
-        bail!("找不到渠道：{id}");
+    let profile = file
+        .profiles
+        .iter()
+        .find(|profile| profile.id == id)
+        .with_context(|| format!("找不到渠道：{id}"))?;
+    if !credential_ready(paths, profile) {
+        match profile.auth {
+            ProviderAuth::ApiKey => {
+                bail!("渠道「{}」尚未填写 API Key，请先完成配置", profile.name);
+            }
+            ProviderAuth::Chatgpt => {
+                bail!("渠道「{}」尚未完成 ChatGPT 订阅授权，请先登录", profile.name);
+            }
+        }
     }
     file.active_profile_id = id.to_string();
     sync_active(&mut file);
@@ -545,7 +557,12 @@ fn load_for_update(paths: &Paths) -> Result<SettingsFile> {
         }
         Err(error) => return Err(error).context("无法读取设置文件"),
     };
-    serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("设置文件格式不正确，请修复后重试"))
+    parse_settings(&text)
+}
+
+fn parse_settings(text: &str) -> Result<SettingsFile> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    serde_json::from_str(text).map_err(|_| anyhow::anyhow!("设置文件格式不正确，请修复后重试"))
 }
 
 fn required_single_line(value: &str, label: &str, max: usize) -> Result<String> {
@@ -754,8 +771,79 @@ pub fn chatgpt_credential_path() -> Option<PathBuf> {
 
 pub fn chatgpt_credential_ready() -> bool {
     chatgpt_credential_path()
-        .and_then(|path| fs::metadata(path).ok())
-        .is_some_and(|metadata| metadata.is_file() && metadata.len() > 16)
+        .is_some_and(|path| chatgpt_credential_ready_at(&path))
+}
+
+fn chatgpt_credential_ready_at(path: &Path) -> bool {
+    let Ok(sealed) = fs::read(path) else {
+        return false;
+    };
+    let Some(plain) = unseal_chatgpt_credential(&sealed) else {
+        return false;
+    };
+    let Ok(saved) = serde_json::from_slice::<serde_json::Value>(&plain) else {
+        return false;
+    };
+    let refresh_ready = saved
+        .get("refresh")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|value| !value.is_empty());
+    let direct_scope = saved
+        .get("scopes")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|scopes| {
+            scopes
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|scope| scope == "chatgpt.tokens.use.direct")
+        });
+    refresh_ready && direct_scope
+}
+
+#[cfg(windows)]
+fn unseal_chatgpt_credential(sealed: &[u8]) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
+    };
+
+    if sealed.is_empty() || sealed.len() > u32::MAX as usize {
+        return None;
+    }
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: sealed.len() as u32,
+        pbData: sealed.as_ptr().cast_mut(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptUnprotectData(
+            &input,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    }
+    .ok()?;
+    if output.pbData.is_null() || output.cbData == 0 {
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
+        }
+        return None;
+    }
+    let plain = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+    unsafe {
+        std::ptr::write_bytes(output.pbData, 0, output.cbData as usize);
+        let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
+    }
+    Some(plain)
+}
+
+#[cfg(not(windows))]
+fn unseal_chatgpt_credential(_sealed: &[u8]) -> Option<Vec<u8>> {
+    None
 }
 
 pub fn read_env_key_named(path: &Path, variable: &str) -> Option<String> {
@@ -970,6 +1058,40 @@ mod tests {
     }
 
     #[test]
+    fn legacy_settings_with_a_utf8_bom_can_be_loaded_and_updated() {
+        let paths = fixture();
+        fs::write(
+            &paths.settings_file,
+            "\u{feff}{\"provider\":\"deepseek\",\"model\":\"deepseek-flash\",\"endpointMs\":650,\"threshold\":450,\"preRollMs\":250,\"autoStart\":true,\"launchAtLogin\":false,\"minimizeToTray\":true}",
+        )
+        .unwrap();
+        write_env_keys(
+            &paths.env_file(),
+            &[(DEEPSEEK_KEY_ENV, "sk-fixture-bom-1234")],
+        )
+        .unwrap();
+
+        let loaded = load(&paths);
+        assert_eq!(loaded.active_profile_id, "deepseek");
+        assert_eq!(loaded.threshold, 450);
+        assert_eq!(loaded.profiles.len(), 3);
+        assert!(credential_ready(&paths, &loaded.profiles[0]));
+
+        let migrated = activate_profile(&paths, "deepseek").unwrap();
+        assert_eq!(migrated.active_profile_id, "deepseek");
+        let written = fs::read_to_string(&paths.settings_file).unwrap();
+        assert!(!written.starts_with('\u{feff}'));
+        assert!(written.contains("\"profiles\""));
+        let mut with_bom = b"\xef\xbb\xbf".to_vec();
+        with_bom.extend_from_slice(written.as_bytes());
+        fs::write(&paths.settings_file, with_bom).unwrap();
+        let reloaded = load(&paths);
+        assert_eq!(reloaded.active_profile_id, "deepseek");
+        assert_eq!(reloaded.profiles.len(), 3);
+        fs::remove_dir_all(paths.runtime).unwrap();
+    }
+
+    #[test]
     fn profile_keys_are_isolated_masked_and_other_env_lines_survive() {
         let paths = fixture();
         fs::write(&paths.env_file(), "# keep me\nOTHER=value\n").unwrap();
@@ -1046,6 +1168,11 @@ mod tests {
         assert_eq!(after.active_profile_id, id);
         assert!(read_env_key_named(&paths.env_file(), DEEPSEEK_KEY_ENV).is_some());
         assert!(delete_profile(&paths, &id).is_err());
+        write_env_keys(
+            &paths.env_file(),
+            &[("OPENAI_API_KEY", "fixture-openai-key-1234")],
+        )
+        .unwrap();
         activate_profile(&paths, "openai").unwrap();
         let after = delete_profile(&paths, &id).unwrap();
         assert!(after.profiles.iter().all(|profile| profile.id != id));
@@ -1060,6 +1187,85 @@ mod tests {
                 .to_string()
                 .contains("至少")
         );
+        fs::remove_dir_all(paths.runtime).unwrap();
+    }
+
+    #[test]
+    fn activation_rejects_missing_credentials_before_changing_the_active_profile() {
+        let paths = fixture();
+        write_json(&paths.settings_file, &SettingsFile::default()).unwrap();
+
+        let api_error = activate_profile(&paths, "openai").unwrap_err().to_string();
+        assert!(api_error.contains("尚未填写 API Key"));
+        assert_eq!(load(&paths).active_profile_id, "deepseek");
+
+        let chatgpt_error = activate_profile(&paths, "chatgpt").unwrap_err().to_string();
+        assert!(chatgpt_error.contains("尚未完成 ChatGPT 订阅授权"));
+        assert_eq!(load(&paths).active_profile_id, "deepseek");
+        fs::remove_dir_all(paths.runtime).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn chatgpt_credentials_require_a_complete_encrypted_subscription_session() {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+        };
+
+        fn seal(plain: &[u8]) -> Vec<u8> {
+            let input = CRYPT_INTEGER_BLOB {
+                cbData: plain.len() as u32,
+                pbData: plain.as_ptr().cast_mut(),
+            };
+            let mut output = CRYPT_INTEGER_BLOB::default();
+            unsafe {
+                CryptProtectData(
+                    &input,
+                    None,
+                    None,
+                    None,
+                    None,
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut output,
+                )
+            }
+            .unwrap();
+            let bytes =
+                unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }
+                    .to_vec();
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
+            }
+            bytes
+        }
+
+        let paths = fixture();
+        let credential = paths.runtime.join("chatgpt.dat");
+        fs::write(
+            &credential,
+            seal(br#"{"host":"machine","client":"client-id"}"#),
+        )
+        .unwrap();
+        assert!(!chatgpt_credential_ready_at(&credential));
+
+        fs::write(
+            &credential,
+            seal(
+                br#"{"refresh":"fixture-refresh","access":"fixture-access","scopes":["openid"]}"#,
+            ),
+        )
+        .unwrap();
+        assert!(!chatgpt_credential_ready_at(&credential));
+
+        fs::write(
+            &credential,
+            seal(
+                br#"{"refresh":"fixture-refresh","access":"fixture-access","scopes":["chatgpt.tokens.use.direct"]}"#,
+            ),
+        )
+        .unwrap();
+        assert!(chatgpt_credential_ready_at(&credential));
         fs::remove_dir_all(paths.runtime).unwrap();
     }
 

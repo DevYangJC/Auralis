@@ -9,6 +9,7 @@ import {
   TrashIcon,
 } from "./Icon";
 import type {
+  ChatgptLoginStatus,
   ConnectionResult,
   ProviderAuth,
   ProviderProfile,
@@ -24,30 +25,36 @@ const DEEPSEEK_URL = "https://api.deepseek.com";
 type ProvidersViewProps = {
   settings: Settings | null;
   status: Status | null;
+  loginStatus: ChatgptLoginStatus | null;
   busy: boolean;
-  onSave: (input: ProviderProfileInput) => Promise<void>;
+  onSave: (input: ProviderProfileInput) => Promise<Settings>;
   onDelete: (id: string) => Promise<void>;
   onActivate: (id: string) => Promise<void>;
   onTest: (id: string) => Promise<ConnectionResult>;
-  onOpenLogin: (forceNew: boolean) => Promise<void>;
+  onOpenLogin: (forceNew: boolean, activateProfileId?: string | null) => Promise<void>;
+  onCancelLogin: () => Promise<void>;
+  onOpenProviderConsole: (protocol: ProviderProtocol) => Promise<void>;
   onOpenTranscriptionSettings: () => void;
 };
 
 type DialogState =
   | { mode: "create" }
-  | { mode: "edit"; id: string };
+  | { mode: "edit"; id: string; activateAfterSave?: boolean };
 
 type PendingAction = string | null;
 
 export function ProvidersView({
   settings,
   status,
+  loginStatus,
   busy,
   onSave,
   onDelete,
   onActivate,
   onTest,
   onOpenLogin,
+  onCancelLogin,
+  onOpenProviderConsole,
   onOpenTranscriptionSettings,
 }: ProvidersViewProps) {
   const [dialog, setDialog] = useState<DialogState | null>(null);
@@ -68,6 +75,10 @@ export function ProvidersView({
     (profile) => profile.auth === "chatgpt" && profile.credentialReady,
   );
   const listening = status?.state === "listening" || status?.state === "starting";
+  const authorizationTarget = loginStatus?.targetProfileId
+    ? settings.profiles.find((profile) => profile.id === loginStatus.targetProfileId) ?? null
+    : null;
+  const authorizationRunning = Boolean(loginStatus?.running);
 
   async function runTest(profile: ProviderProfile) {
     setPending(`test:${profile.id}`);
@@ -89,7 +100,22 @@ export function ProvidersView({
   }
 
   async function switchProfile(profile: ProviderProfile) {
-    if (profile.current || pending) return;
+    if (profile.current || pending || authorizationRunning) return;
+    if (profile.auth === "chatgpt" && !profile.credentialReady) {
+      setPending(`authorize:${profile.id}`);
+      try {
+        await onOpenLogin(false, profile.id);
+      } catch {
+        // App keeps the actionable backend error visible.
+      } finally {
+        setPending(null);
+      }
+      return;
+    }
+    if (!profile.credentialReady) {
+      setDialog({ mode: "edit", id: profile.id, activateAfterSave: true });
+      return;
+    }
     setPending(`activate:${profile.id}`);
     try {
       await onActivate(profile.id);
@@ -131,6 +157,37 @@ export function ProvidersView({
           添加渠道
         </button>
       </div>
+
+      {(authorizationRunning || loginStatus?.error) && (
+        <div
+          className={`provider-login-banner ${loginStatus?.error ? "is-error" : ""}`}
+          role={loginStatus?.error ? "alert" : "status"}
+        >
+          {authorizationRunning ? (
+            <>
+              <span className="button-spinner" />
+              <div>
+                <strong>
+                  正在等待{authorizationTarget ? `「${authorizationTarget.name}」` : " ChatGPT"} 浏览器授权
+                </strong>
+                <p>请在弹出的 OpenAI 页面完成登录并同意授权。完成后软件会自动保存凭据并切换渠道。</p>
+              </div>
+              <button
+                type="button"
+                className="ghost-button login-banner-cancel"
+                onClick={() => void onCancelLogin()}
+              >
+                取消等待
+              </button>
+            </>
+          ) : (
+            <div>
+              <strong>授权未完成</strong>
+              <p>{loginStatus?.error}</p>
+            </div>
+          )}
+        </div>
+      )}
 
       <section className="provider-summary" aria-label="当前渠道与语音转写">
         {active ? (
@@ -216,7 +273,9 @@ export function ProvidersView({
       <section className="providers-grid" aria-label="模型渠道列表">
         {settings.profiles.map((profile) => {
           const testing = pending === `test:${profile.id}`;
-          const activating = pending === `activate:${profile.id}`;
+          const authorizing =
+            authorizationRunning && loginStatus?.targetProfileId === profile.id;
+          const activating = pending === `activate:${profile.id}` || authorizing;
           const result = testResults[profile.id];
           return (
             <article
@@ -281,10 +340,18 @@ export function ProvidersView({
                   <button
                     className="switch-button"
                     onClick={() => void switchProfile(profile)}
-                    disabled={busy || pending !== null}
+                    disabled={busy || pending !== null || authorizationRunning}
                   >
                     {activating ? <span className="button-spinner" /> : <SparkIcon size={15} />}
-                    {activating ? "正在切换" : "一键切换"}
+                    {authorizing
+                      ? "等待授权"
+                      : profile.auth === "chatgpt" && !profile.credentialReady
+                        ? "授权并切换"
+                        : profile.auth === "apiKey" && !profile.credentialReady
+                          ? "配置并切换"
+                          : activating
+                            ? "正在切换"
+                            : "一键切换"}
                   </button>
                 )}
                 <div className="provider-card-tools">
@@ -299,7 +366,7 @@ export function ProvidersView({
                   <button
                     className="provider-tool-button icon-only"
                     onClick={() => setDialog({ mode: "edit", id: profile.id })}
-                    disabled={busy || pending !== null}
+                    disabled={busy || pending !== null || authorizationRunning}
                     aria-label={`编辑 ${profile.name}`}
                     title="编辑渠道"
                   >
@@ -308,7 +375,7 @@ export function ProvidersView({
                   <button
                     className="provider-tool-button icon-only danger"
                     onClick={() => setDeleteTarget(profile)}
-                    disabled={busy || pending !== null || profile.current}
+                    disabled={busy || pending !== null || authorizationRunning || profile.current}
                     aria-label={`删除 ${profile.name}`}
                     title={profile.current ? "当前渠道不能删除，请先切换" : "删除渠道"}
                   >
@@ -327,10 +394,28 @@ export function ProvidersView({
           profile={editing}
           busy={busy}
           chatgptReady={chatgptReady}
+          loginStatus={loginStatus}
+          activateAfterSave={
+            dialog.mode === "edit" ? Boolean(dialog.activateAfterSave) : false
+          }
           onClose={() => setDialog(null)}
           onOpenLogin={onOpenLogin}
+          onCancelLogin={onCancelLogin}
+          onOpenProviderConsole={onOpenProviderConsole}
           onSave={async (input) => {
-            await onSave(input);
+            const next = await onSave(input);
+            if (dialog.mode === "edit" && dialog.activateAfterSave) {
+              const target = next.profiles.find((profile) => profile.id === dialog.id);
+              if (!target?.credentialReady) {
+                throw new Error("凭据尚未保存成功，暂时无法切换渠道。");
+              }
+              setPending(`activate:${dialog.id}`);
+              try {
+                await onActivate(dialog.id);
+              } finally {
+                setPending(null);
+              }
+            }
             setDialog(null);
           }}
         />
@@ -352,15 +437,23 @@ function ProviderDialog({
   profile,
   busy,
   chatgptReady,
+  loginStatus,
+  activateAfterSave,
   onClose,
   onOpenLogin,
+  onCancelLogin,
+  onOpenProviderConsole,
   onSave,
 }: {
   profile: ProviderProfile | null;
   busy: boolean;
   chatgptReady: boolean;
+  loginStatus: ChatgptLoginStatus | null;
+  activateAfterSave: boolean;
   onClose: () => void;
-  onOpenLogin: (forceNew: boolean) => Promise<void>;
+  onOpenLogin: (forceNew: boolean, activateProfileId?: string | null) => Promise<void>;
+  onCancelLogin: () => Promise<void>;
+  onOpenProviderConsole: (protocol: ProviderProtocol) => Promise<void>;
   onSave: (input: ProviderProfileInput) => Promise<void>;
 }) {
   const editing = Boolean(profile);
@@ -369,6 +462,7 @@ function ProviderDialog({
   const [openingLogin, setOpeningLogin] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loginMessage, setLoginMessage] = useState<string | null>(null);
+  const loginRunning = Boolean(loginStatus?.running);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -435,7 +529,7 @@ function ProviderDialog({
     try {
       const forceNew = chatgptReady;
       await onOpenLogin(forceNew);
-      setLoginMessage("登录窗口已打开，请在浏览器完成授权。完成后关闭窗口再返回这里。");
+      setLoginMessage("浏览器授权已打开，请完成登录并同意授权。软件会自动保存凭据。");
     } catch (reason) {
       setError(String(reason));
     } finally {
@@ -494,7 +588,11 @@ function ProviderDialog({
           <div>
             <span className="section-kicker">{editing ? "编辑渠道" : "新增渠道"}</span>
             <h3 id="provider-dialog-title">
-              {editing ? `调整 ${profile?.name}` : "接入一个新的模型渠道"}
+              {activateAfterSave
+                ? `连接 ${profile?.name}`
+                : editing
+                  ? `调整 ${profile?.name}`
+                  : "接入一个新的模型渠道"}
             </h3>
           </div>
           <button
@@ -509,6 +607,16 @@ function ProviderDialog({
         </header>
 
         <form onSubmit={(event) => void submit(event)}>
+          {activateAfterSave && (
+            <div className="provider-activation-hint" role="status">
+              <SparkIcon size={16} />
+              <div>
+                <strong>先补齐凭据，再自动切换</strong>
+                <p>保存成功后会立即切换到该渠道；如果监听器正在运行，也会自动安全重启。</p>
+              </div>
+            </div>
+          )}
+
           <label className="dialog-field">
             <span>渠道名称</span>
             <input
@@ -516,7 +624,7 @@ function ProviderDialog({
               onChange={(event) => setDraft((current) => ({ ...current, name: event.target.value }))}
               placeholder="例如：团队视觉网关"
               maxLength={64}
-              autoFocus
+              autoFocus={!activateAfterSave}
             />
           </label>
 
@@ -617,6 +725,7 @@ function ProviderDialog({
                   placeholder={savedKeyLabel ? `已保存 ${savedKeyLabel}，留空不变` : "粘贴渠道 API Key"}
                   autoComplete="off"
                   spellCheck={false}
+                  autoFocus={activateAfterSave}
                 />
               </label>
               {savedKeyLabel && (
@@ -638,32 +747,81 @@ function ProviderDialog({
                   </span>
                 </label>
               )}
-              <p className="dialog-hint">
-                Key 保存在本机运行目录的 <code>.env</code> 中，每个渠道使用独立变量，不会回显或写入日志。
-              </p>
+              <div className="dialog-hint-row">
+                <p className="dialog-hint">
+                  Key 保存在本机运行目录的 <code>.env</code> 中，每个渠道使用独立变量，不会回显或写入日志。
+                  {draft.auth === "apiKey" &&
+                    draft.protocol === "openai" &&
+                    draft.baseUrl === OPENAI_URL &&
+                    " OpenAI API 使用独立的 API Key，不复用 ChatGPT 订阅授权。"}
+                </p>
+                {canOpenKeyConsole(draft.protocol, draft.baseUrl) && (
+                  <button
+                    type="button"
+                    className="text-button dialog-console-link"
+                    onClick={() => void onOpenProviderConsole(draft.protocol)}
+                  >
+                    获取官方 API Key
+                    <ArrowIcon size={14} />
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
           {draft.auth === "chatgpt" && (
-            <div className={`chatgpt-login-panel ${chatgptReady ? "is-ready" : ""}`}>
+            <div
+              className={`chatgpt-login-panel ${
+                loginRunning
+                  ? "is-running"
+                  : loginStatus?.error
+                    ? "is-error"
+                    : chatgptReady
+                      ? "is-ready"
+                      : ""
+              }`}
+            >
               <span className="login-panel-icon">C</span>
               <div>
-                <strong>{chatgptReady ? "已检测到本机 ChatGPT 登录" : "尚未登录 ChatGPT 订阅"}</strong>
-                <p>订阅用于操作模型请求，不包含语音转写；语音仍需 DeepSeek ASR Key。</p>
-                <button
-                  type="button"
-                  className="text-button"
-                  onClick={() => void openLogin()}
-                  disabled={openingLogin}
-                >
-                  {openingLogin
-                    ? "正在打开登录窗口"
+                <strong>
+                  {loginRunning
+                    ? "正在等待浏览器授权"
                     : chatgptReady
-                      ? "重新登录 ChatGPT"
-                      : "打开 ChatGPT 登录"}
-                  <ArrowIcon size={15} />
-                </button>
-                {loginMessage && <small>{loginMessage}</small>}
+                      ? "已检测到本机 ChatGPT 登录"
+                      : "尚未登录 ChatGPT 订阅"}
+                </strong>
+                <p>订阅用于操作模型请求，不包含语音转写；语音仍需 DeepSeek ASR Key。</p>
+                {loginRunning ? (
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => void onCancelLogin()}
+                  >
+                    取消等待
+                    <ArrowIcon size={15} />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => void openLogin()}
+                    disabled={openingLogin}
+                  >
+                    {openingLogin
+                      ? "正在打开登录窗口"
+                      : chatgptReady
+                        ? "重新登录 ChatGPT"
+                        : "打开 ChatGPT 登录"}
+                    <ArrowIcon size={15} />
+                  </button>
+                )}
+                {loginStatus?.error && <small className="is-error">{loginStatus.error}</small>}
+                {!loginStatus?.error &&
+                  (loginRunning || !chatgptReady ? (
+                    loginMessage && <small>{loginMessage}</small>
+                  ) : (
+                    <small>本机已保存有效的 ChatGPT 订阅授权。</small>
+                  ))}
               </div>
             </div>
           )}
@@ -676,7 +834,13 @@ function ProviderDialog({
             </button>
             <button type="submit" className="primary-button dialog-submit" disabled={saving || busy}>
               {saving ? <span className="button-spinner is-dark" /> : <CheckIcon size={17} />}
-              {saving ? "正在保存" : "保存渠道"}
+              {saving
+                ? activateAfterSave
+                  ? "正在连接"
+                  : "正在保存"
+                : activateAfterSave
+                  ? "保存并切换"
+                  : "保存渠道"}
             </button>
           </footer>
         </form>
@@ -809,6 +973,14 @@ function defaultModel(protocol: ProviderProtocol) {
 
 function defaultUrl(protocol: ProviderProtocol) {
   return protocol === "deepseek" ? DEEPSEEK_URL : OPENAI_URL;
+}
+
+function canOpenKeyConsole(protocol: ProviderProtocol, baseUrl: string) {
+  const normalized = baseUrl.trim().replace(/\/+$/, "");
+  return (
+    (protocol === "openai" && normalized === OPENAI_URL) ||
+    (protocol === "deepseek" && normalized === DEEPSEEK_URL)
+  );
 }
 
 function shortHost(value: string) {

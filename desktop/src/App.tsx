@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -20,6 +28,7 @@ import {
 import { ProvidersView } from "./ProvidersView";
 import { StatusOrb } from "./StatusOrb";
 import type {
+  ChatgptLoginStatus,
   ConnectionResult,
   LogEntry,
   ProviderProfile,
@@ -47,19 +56,38 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [loginStatus, setLoginStatus] = useState<ChatgptLoginStatus | null>(null);
+  const loginWasRunning = useRef(false);
 
   const refresh = useCallback(async () => {
     try {
-      const [nextStatus, nextSettings, nextLogs] = await Promise.all([
+      const [nextStatus, nextSettings, nextLoginStatus, nextLogs] = await Promise.all([
         invoke<Status>("get_status"),
         invoke<Settings>("get_settings"),
+        invoke<ChatgptLoginStatus>("get_chatgpt_login_status"),
         invoke<LogEntry[]>("get_logs", { source: "listener", max: 80 }),
       ]);
       setStatus(nextStatus);
+      setLoginStatus((current) =>
+        JSON.stringify(current) === JSON.stringify(nextLoginStatus) ? current : nextLoginStatus,
+      );
       setSettings((current) =>
         JSON.stringify(current) === JSON.stringify(nextSettings) ? current : nextSettings,
       );
       setLogs((current) => (current.length === 0 ? nextLogs : current));
+      if (loginWasRunning.current && !nextLoginStatus.running) {
+        if (nextLoginStatus.error) {
+          setError(nextLoginStatus.error);
+        } else if (nextLoginStatus.activatedProfileId) {
+          const activated = nextSettings.profiles.find(
+            (profile) => profile.id === nextLoginStatus.activatedProfileId,
+          );
+          setToast(`已完成 ChatGPT 授权并切换到 ${activated?.name ?? nextLoginStatus.activatedProfileId}`);
+        } else {
+          setToast("ChatGPT 授权已完成并保存到本机");
+        }
+      }
+      loginWasRunning.current = nextLoginStatus.running;
     } catch (reason) {
       setError(String(reason));
     }
@@ -97,6 +125,12 @@ export default function App() {
     const timer = window.setTimeout(() => setToast(null), 3200);
     return () => window.clearTimeout(timer);
   }, [toast]);
+
+  useEffect(() => {
+    if (!loginStatus?.running) return;
+    const timer = window.setInterval(() => void refresh(), 750);
+    return () => window.clearInterval(timer);
+  }, [loginStatus?.running, refresh]);
 
   async function run(action: "start" | "stop" | "restart") {
     setBusy(true);
@@ -168,6 +202,7 @@ export default function App() {
       } else {
         setToast("渠道已保存");
       }
+      return next;
     } catch (reason) {
       setError(String(reason));
       throw reason;
@@ -228,13 +263,44 @@ export default function App() {
     }
   }
 
-  async function openChatgptLogin(forceNew: boolean) {
+  async function openChatgptLogin(forceNew: boolean, activateProfileId: string | null = null) {
     setError(null);
     try {
-      await invoke("open_chatgpt_login", { forceNew });
-      setToast("已打开 ChatGPT 登录窗口，请在浏览器完成授权");
-      window.setTimeout(() => void refresh(), 1600);
-      window.setTimeout(() => void refresh(), 6000);
+      const next = await invoke<ChatgptLoginStatus>("open_chatgpt_login", {
+        forceNew,
+        activateProfileId,
+      });
+      setLoginStatus(next);
+      loginWasRunning.current = next.running;
+      setToast(
+        activateProfileId
+          ? "已打开浏览器授权，完成后将自动切换渠道"
+          : "已打开浏览器授权，完成后会自动保存登录",
+      );
+      window.setTimeout(() => void refresh(), 1000);
+    } catch (reason) {
+      setError(String(reason));
+      throw reason;
+    }
+  }
+
+  async function openProviderConsole(protocol: ProviderProfile["protocol"]) {
+    setError(null);
+    try {
+      await invoke("open_provider_console", { protocol });
+    } catch (reason) {
+      setError(String(reason));
+      throw reason;
+    }
+  }
+
+  async function cancelChatgptLogin() {
+    setError(null);
+    try {
+      const next = await invoke<ChatgptLoginStatus>("cancel_chatgpt_login");
+      setLoginStatus(next);
+      loginWasRunning.current = false;
+      setToast("已取消等待 ChatGPT 授权");
     } catch (reason) {
       setError(String(reason));
       throw reason;
@@ -255,6 +321,17 @@ export default function App() {
       if (action === "minimize") await current.minimize();
       if (action === "maximize") await current.toggleMaximize();
       if (action === "close") await current.close();
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  async function beginWindowDrag(event: ReactMouseEvent<HTMLElement>) {
+    if (event.button !== 0) return;
+    const target = event.target;
+    if (target instanceof Element && target.closest("button, input, a, [data-no-drag]")) return;
+    try {
+      await getCurrentWindow().startDragging();
     } catch (reason) {
       setError(String(reason));
     }
@@ -290,10 +367,10 @@ export default function App() {
       </aside>
 
       <main className="main">
-        <header className="topbar" data-tauri-drag-region>
-          <div className="title-block" data-tauri-drag-region>
-            <span className="title-kicker" data-tauri-drag-region>Auralis / 桌面控制台</span>
-            <h1 data-tauri-drag-region>让声音直接落地。</h1>
+        <header className="topbar" onMouseDown={(event) => void beginWindowDrag(event)}>
+          <div className="title-block">
+            <span className="title-kicker">Auralis / 桌面控制台</span>
+            <h1>让声音直接落地。</h1>
           </div>
           <div className="top-actions">
             <span className={`mode-pill ${status?.state === "listening" ? "is-live" : ""}`}>
@@ -317,51 +394,58 @@ export default function App() {
           </div>
         </header>
 
-        {view === "overview" && (
-          <Overview
-            status={status}
-            settings={settings}
-            logs={logs}
-            busy={busy}
-            onAction={(action) => void run(action)}
-            onNavigate={setView}
-            onOpenRuntime={() => void openRuntime()}
-            onOpenLogs={() => void openLogs()}
-          />
-        )}
+        <div className="content-scroll">
+          {view === "overview" && (
+            <Overview
+              status={status}
+              settings={settings}
+              logs={logs}
+              busy={busy}
+              onAction={(action) => void run(action)}
+              onNavigate={setView}
+              onOpenRuntime={() => void openRuntime()}
+              onOpenLogs={() => void openLogs()}
+            />
+          )}
 
-        {view === "providers" && (
-          <ProvidersView
-            settings={settings}
-            status={status}
-            busy={busy}
-            onSave={(input) => saveProviderProfile(input)}
-            onDelete={(id) => deleteProviderProfile(id)}
-            onActivate={(id) => activateProviderProfile(id)}
-            onTest={(id) => testProviderProfile(id)}
-            onOpenLogin={(forceNew) => openChatgptLogin(forceNew)}
-            onOpenTranscriptionSettings={() => setView("settings")}
-          />
-        )}
+          {view === "providers" && (
+            <ProvidersView
+              settings={settings}
+              status={status}
+              loginStatus={loginStatus}
+              busy={busy}
+              onSave={(input) => saveProviderProfile(input)}
+              onDelete={(id) => deleteProviderProfile(id)}
+              onActivate={(id) => activateProviderProfile(id)}
+              onTest={(id) => testProviderProfile(id)}
+              onOpenLogin={(forceNew, activateProfileId) =>
+                openChatgptLogin(forceNew, activateProfileId ?? null)
+              }
+              onCancelLogin={() => cancelChatgptLogin()}
+              onOpenProviderConsole={(protocol) => openProviderConsole(protocol)}
+              onOpenTranscriptionSettings={() => setView("settings")}
+            />
+          )}
 
-        {view === "settings" && (
-          <SettingsView
-            settings={settings}
-            busy={busy}
-            onSave={(update) => saveSettings(update)}
-            onOpenRuntime={() => void openRuntime()}
-            onOpenSettingsFile={() => void openSettingsFile()}
-            onManageProviders={() => setView("providers")}
-          />
-        )}
+          {view === "settings" && (
+            <SettingsView
+              settings={settings}
+              busy={busy}
+              onSave={(update) => saveSettings(update)}
+              onOpenRuntime={() => void openRuntime()}
+              onOpenSettingsFile={() => void openSettingsFile()}
+              onManageProviders={() => setView("providers")}
+            />
+          )}
 
-        {view === "logs" && (
-          <LogsView
-            initial={logs}
-            onOpenLogs={() => void openLogs()}
-            onOpenRuntime={() => void openRuntime()}
-          />
-        )}
+          {view === "logs" && (
+            <LogsView
+              initial={logs}
+              onOpenLogs={() => void openLogs()}
+              onOpenRuntime={() => void openRuntime()}
+            />
+          )}
+        </div>
       </main>
 
       {toast && <div className="toast">{toast}</div>}
