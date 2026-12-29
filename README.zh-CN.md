@@ -220,6 +220,7 @@ Key 按以下顺序查找：
 | `[model] provider` | `openai`、`deepseek` 或自定义 `[provider.<名称>]` |
 | `[model] instant` | 在本地执行精确的整句快捷指令；设为 `false` 可恢复全部交给模型的旧路径 |
 | `[provider.*] model`、`effort`、`tier` | 模型 ID、推理强度和服务档位 |
+| `[provider.*] twice`、`plain_after_ms` | DeepSeek 协议渠道的延迟策略：同时竞速两份截图请求，并在请求持续无输出时追加一次无推理回退 |
 | `[provider.*] live` | 设为 `""` 可关闭 Live，改用按住说话 |
 | `[audio] microphone` | 设备名称的一部分；留空使用 Windows 默认设备，`auralis mic` 可测量全部设备 |
 | `[session] ask_first` | 执行不可撤销步骤前先确认 |
@@ -389,6 +390,18 @@ flowchart LR
 DeepSeek 的无状态传输会原样保留最近四张截图，把更早的截图换成简短占位文字；任务观察、工具调用、工具结果和推理历史仍保留在对话中。任务暂停不会清空已保留的上下文，空闲也不会因此重新开始会话。滚动保护会在方向反复切换或连续多次画面不变时提醒模型；提醒后仍继续滚动时，任务会暂停并拒绝后续滚动，直到完成另一种真实操作。
 
 自定义服务商通过 `api = "openai"` 或 `api = "deepseek"` 指定协议，并获得独立的提示词目录。
+
+DeepSeek 协议渠道默认优先保证响应速度：`effort = "none"`、`twice = true`、`plain_after_ms = 4000`。每个带截图的请求会同时发送两份，先到的有效回答生效，因此模型请求费用约为原来的两倍。只要任一副本开始产生动作，就不会再发回退请求；若四秒后两份都仍无任何产出，才会追加一次强制关闭推理的回退请求。该回退复用同一张截图与 UIA 快照，只允许普通鼠标键盘操作、安全的 UI Automation 元素动作、打开应用和非最终标注，不能结束任务、请求确认、等待、切换屏幕或修改任务名与笔记。正常请求会保留显式配置的 `effort`；无推理回退按设计强制使用 `none`。
+
+如果更在意费用、可以接受偶发的长尾延迟，可同时关闭双副本与无推理回退：
+
+```toml
+[provider.deepseek]
+twice = false
+plain_after_ms = 0
+```
+
+OpenAI 协议渠道会忽略 `twice` 与 `plain_after_ms`。
 
 ## 历史性能参考
 

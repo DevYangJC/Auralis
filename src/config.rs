@@ -91,6 +91,8 @@ lines!(ProviderLines {
     small_height: u32,
     halves: bool,
     show_press: bool,
+    twice: bool,
+    plain_after_ms: u64,
     keep_tokens: u64,
     url: String,
     key_env: String,
@@ -115,6 +117,10 @@ pub struct Provider {
     pub halves: bool,
     /// After a click that changed nothing on the screen, the place goes along with the next picture, enlarged.
     pub show_press: bool,
+    /// Ask every full-screen question twice at once and keep the first valid answer. DeepSeek only.
+    pub twice: bool,
+    /// If a full-screen question has produced nothing after this long, retry it as a plain request. DeepSeek only.
+    pub plain_after_ms: u64,
     pub keep_tokens: u64,
     pub url: String,
     /// The environment variable the key is in.
@@ -137,11 +143,11 @@ impl Provider {
         let s = String::from;
         match api {
             Api::OpenAi => Self {
-                name: s(OPENAI), api, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), think: s("medium"), tier: s("fast"), small_height: 600, halves: false, show_press: false, keep_tokens: 32_000,
+                name: s(OPENAI), api, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), think: s("medium"), tier: s("fast"), small_height: 600, halves: false, show_press: false, twice: false, plain_after_ms: 0, keep_tokens: 32_000,
                 url: s(OPENAI_URL), key_env: s("OPENAI_API_KEY"), live: s("gpt-live-1.2"), transcribe: s(OPENAI), price: Price::default(),
             },
             Api::DeepSeek => Self {
-                name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), think: s("high"), tier: String::new(), small_height: 0, halves: false, show_press: true, keep_tokens: 64_000,
+                name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), think: s("high"), tier: String::new(), small_height: 0, halves: false, show_press: true, twice: true, plain_after_ms: 4000, keep_tokens: 64_000,
                 url: s("https://api.deepseek.com"), key_env: s("DEEPSEEK_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), price: Price::default(),
             },
         }
@@ -302,6 +308,8 @@ impl Config {
             small_height: l.small_height.unwrap_or(base.small_height),
             halves: l.halves.unwrap_or(base.halves),
             show_press: l.show_press.unwrap_or(base.show_press),
+            twice: l.twice.unwrap_or(base.twice) && api == Api::DeepSeek,
+            plain_after_ms: if api == Api::DeepSeek { l.plain_after_ms.unwrap_or(base.plain_after_ms) } else { 0 },
             keep_tokens: l.keep_tokens.unwrap_or(base.keep_tokens),
             url: l.url.unwrap_or(base.url),
             key_env: l.key_env.unwrap_or(base.key_env),
@@ -386,6 +394,9 @@ impl Config {
         }
         if b.small_height != 0 && !(300..=1080).contains(&b.small_height) {
             return Err(format!("{section} small_height 应为 0 或 300–1080，当前为 {}", b.small_height));
+        }
+        if b.plain_after_ms != 0 && !(500..=60_000).contains(&b.plain_after_ms) {
+            return Err(format!("{section} plain_after_ms 应为 0 或 500–60000，当前为 {}", b.plain_after_ms));
         }
         for (name, v) in [("gate", self.live.gate), ("act_gate", self.live.act_gate)] {
             if !(0.0..=1.0).contains(&v) {
@@ -484,6 +495,24 @@ mod tests {
     fn deepseek_keeps_enough_context_for_several_visual_rounds() {
         let c = read("[model]\nprovider = \"deepseek\"").unwrap();
         assert!(c.provider.keep_tokens >= 48_000, "DeepSeek stateless history was being reset after about two visual rounds: {}", c.provider.keep_tokens);
+    }
+
+    #[test]
+    fn deepseek_screen_requests_can_race_and_fall_back_to_a_plain_retry() {
+        let c = read("[model]\nprovider = \"deepseek\"").unwrap();
+        assert_eq!((c.provider.effort.as_str(), c.provider.twice, c.provider.plain_after_ms), ("none", true, 4000));
+        let off = read("[model]\nprovider = \"deepseek\"\n[provider.deepseek]\ntwice = false\nplain_after_ms = 0").unwrap();
+        assert_eq!((off.provider.twice, off.provider.plain_after_ms), (false, 0));
+        let custom = read("[model]\nprovider = \"cheap\"\n[provider.cheap]\napi = \"deepseek\"").unwrap();
+        assert_eq!((custom.provider.twice, custom.provider.plain_after_ms), (true, 4000));
+        let openai = read("[provider.openai]\ntwice = true\nplain_after_ms = 100").unwrap();
+        assert_eq!((openai.provider.twice, openai.provider.plain_after_ms), (false, 0), "OpenAI uses server-side conversation state");
+        let explicit = read("[model]\nprovider = \"deepseek\"\n[provider.deepseek]\neffort = \"low\"").unwrap();
+        assert_eq!(explicit.provider.effort, "low", "an explicit choice is preserved");
+        for bad in [1, 499, 60_001] {
+            let text = format!("[model]\nprovider = \"deepseek\"\n[provider.deepseek]\nplain_after_ms = {bad}");
+            assert!(read(&text).unwrap_err().contains("plain_after_ms"), "{bad}");
+        }
     }
 
     #[test]

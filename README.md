@@ -220,6 +220,7 @@ On first run, Auralis creates a commented `settings.toml`. The complete defaults
 | `[model] provider` | `openai`, `deepseek`, or a custom `[provider.<name>]` |
 | `[model] instant` | Run exact whole-sentence shortcuts locally; set `false` to send everything through the model |
 | `[provider.*] model`, `effort`, `tier` | Model ID, reasoning effort, and service tier |
+| `[provider.*] twice`, `plain_after_ms` | DeepSeek-protocol latency controls: race two screenshot requests and add one no-reasoning fallback when a request stays silent |
 | `[provider.*] live` | `""` disables Live and uses push-to-talk |
 | `[audio] microphone` | Part of the device name; empty selects the Windows default. `auralis mic` measures every device |
 | `[session] ask_first` | Ask before irreversible actions |
@@ -389,6 +390,18 @@ The element-table steps are `click_element` and `focus_element` with an element 
 For DeepSeek's stateless transport, the four newest screenshots remain verbatim while older ones become short placeholders; task observations, tool calls, tool results, and reasoning stay in the conversation. A paused task keeps its written context, and an at-rest pause no longer starts a new conversation. A scroll guard warns after repeated direction reversals or unchanged screens; if scrolling continues after that warning, the task pauses and refuses more scrolls until a different real action succeeds.
 
 A custom provider selects its protocol with `api = "openai"` or `api = "deepseek"` and receives its own prompt directory.
+
+DeepSeek-protocol profiles default to lower latency: `effort = "none"`, `twice = true`, and `plain_after_ms = 4000`. Each screenshot request is sent twice at once and the first valid answer wins, so model request cost is roughly doubled. If a copy begins producing an action, no fallback is sent. If neither copy has produced anything after four seconds, one fallback request is sent with reasoning forced off; it reuses the same screenshot and UIA snapshot and may only perform ordinary mouse/keyboard steps, safe UI Automation element actions, app launches, or non-final visual annotations. It cannot finish the task, ask for confirmation, wait, switch screens, or change the task name or notes. An explicitly configured `effort` is preserved for normal requests; the no-reasoning fallback always forces `none`.
+
+To reduce cost at the expense of some tail latency, disable the racing pair and fallback:
+
+```toml
+[provider.deepseek]
+twice = false
+plain_after_ms = 0
+```
+
+`twice` and `plain_after_ms` are ignored for OpenAI-protocol profiles.
 
 ## Historical performance reference
 
