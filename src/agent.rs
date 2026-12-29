@@ -1933,7 +1933,6 @@ impl Agent {
     /// Whether an event from a plain retry is a safe move that may win immediately.
     fn plain_moves(e: &ModelEv) -> bool {
         match e {
-            ModelEv::Aim { .. } => true,
             ModelEv::Growing { action } => action.safe_without_thinking(),
             ModelEv::Call { action, .. } => action.safe_without_thinking(),
             _ => false,
@@ -1956,6 +1955,20 @@ impl Agent {
         let won = self.flights.get(&id).is_some_and(|f| f.won);
         if won && matches!(&e, ModelEv::End { .. } | ModelEv::Failed(_)) {
             return self.on_model_inner(id, size, e);
+        }
+        if let ModelEv::Misread { name, .. } = &e {
+            let name = name.clone();
+            self.forbid_plain(id, &name);
+            return;
+        }
+        // A forbidden step changes what the rest of the row depends on. Do not merely hide it and then
+        // run the following click; let the complete request answer instead.
+        if let ModelEv::Call { action, .. } = &e
+            && !action.safe_without_thinking()
+        {
+            let name = action.name();
+            self.forbid_plain(id, &name);
+            return;
         }
         if Self::plain_moves(&e) {
             return self.on_model_inner(id, size, e);
@@ -1995,6 +2008,33 @@ impl Agent {
         if idle {
             self.once_more("retry", "模型多次返回无效步骤");
         }
+    }
+
+    /// A fallback that has written something it may not do loses the rest of its row. If one safe step is already
+    /// under way, finish it and let the executor clean up; otherwise cancel the fallback now.
+    fn forbid_plain(&mut self, id: u64, name: &str) {
+        let keep = self.flights.get_mut(&id).is_some_and(|f| f.won);
+        let elapsed = if keep {
+            let finish = self.acting.as_ref().is_some_and(|a| a.flight == id);
+            if finish
+                && let Some(a) = self.acting.as_mut().filter(|a| a.flight == id)
+            {
+                    let mut queue = VecDeque::new();
+                    let holds = self.task.steps.iter().any(|s| s.flight == id && s.text.starts_with("hold(") && !s.result.starts_with(DONE));
+                    if holds {
+                        queue.push_back(Queued { action: Action::Release, call: String::new() });
+                    }
+                    (a.queue, a.closed) = (queue, true);
+            }
+            self.flights.get(&id).map_or(0, |f| f.t0.elapsed().as_millis() as u64)
+        } else {
+            self.flights.remove(&id).map_or(0, |f| f.t0.elapsed().as_millis() as u64)
+        };
+        if keep {
+            self.announce();
+        }
+        self.log.ev("plain_ignored", json!({"id": id, "action": name, "ms": elapsed}));
+        self.retry_after_plain();
     }
 
     /// Parts of the screen that go along enlarged: what the model wanted to see, the place it has pressed without anything happening there,
@@ -2578,13 +2618,18 @@ impl Agent {
         let only_marks = self.paused.is_some() || f.looks();
         let (ms, frame) = (f.t0.elapsed().as_millis() as u64, f.basis.frame.clone());
         let (words, thought, plain) = (f.known.heard, f.think, f.plain);
-        if matches!(e, ModelEv::Aim { .. } | ModelEv::Growing { .. } | ModelEv::Call { .. }) {
+        if matches!(e, ModelEv::Growing { .. } | ModelEv::Call { .. }) {
             f.first.get_or_insert(ms);
         }
         match e {
             ModelEv::Aim { x, y } => {
-                f.got = true;
-                if !only_marks && mine && self.marking.is_none() && self.claim(id) {
+                // Coordinates alone do not say what the model means. In a race, an incomplete drag
+                // must not beat a complete click from the other copy.
+                if race.is_none() {
+                    f.got = true;
+                    f.first.get_or_insert(ms);
+                }
+                if race.is_none() && !only_marks && mine && self.marking.is_none() && self.claim(id) {
                     let a = self.acting.as_ref().expect("claimed");
                     let (x, y) = frame.to_desktop(x, y, size);
                     let _ = self.jobs.send(Job::Aim { gen_: a.generation, x, y, basis: a.basis.clone() });

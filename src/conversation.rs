@@ -130,6 +130,16 @@ pub struct Line {
 pub struct Answer {
     pub lane: String,
     pub events: mpsc::UnboundedReceiver<Value>,
+    /// Closes a stateless HTTP request as soon as nobody wants its answer, instead of waiting for the next SSE chunk.
+    cancel: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        if let Some(task) = &self.cancel {
+            task.abort();
+        }
+    }
 }
 
 /// Nothing more comes on this lane after that.
@@ -348,7 +358,7 @@ impl Line {
         said.extend(kept_new);
         forget_old_screens(&mut said, keep);
         let (http, me) = (http.clone(), self.clone());
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let went = async {
                 let req = http.post(&me.url).header(AUTHORIZATION, me.auth.header().await?).header("Content-Type", "application/json").body(whole);
                 let r = req.send().await?;
@@ -376,7 +386,7 @@ impl Line {
                 let _ = tx.send(json!({"type": "error", "message": me.auth.redact(&format!("{e:#}"))}));
             }
         });
-        Ok(Answer { lane, events })
+        Ok(Answer { lane, events, cancel: Some(task) })
     }
 
     /// This answer can be gone on from. All of it belongs to the conversation: DeepSeek turns down a request without the thoughts that
@@ -447,7 +457,7 @@ impl Line {
             }
             bail!("长连接已断开");
         }
-        Ok(Answer { lane, events })
+        Ok(Answer { lane, events, cancel: None })
     }
 }
 
@@ -626,5 +636,65 @@ pub mod tests {
         assert_eq!(joined.matches("\"type\":\"input_image\"").count(), 2, "{joined}");
         assert!(joined.contains("old-2") && joined.contains("new-3") && !joined.contains("old-1"), "{joined}");
         assert!(said.iter().all(|s| serde_json::from_str::<Value>(s).is_ok()), "history must stay valid JSON for the next request");
+    }
+
+    /// Wait until a complete request was received, then stay silent until the client closes its socket.
+    async fn silent_http_line(stream_started: bool) -> (Line, tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Receiver<()>, std::path::PathBuf) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/responses", server.local_addr().unwrap());
+        let (received, ready) = tokio::sync::oneshot::channel();
+        let (closed, gone) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut request = vec![];
+            loop {
+                assert!(socket.read_buf(&mut request).await.unwrap() > 0);
+                let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                let head = String::from_utf8_lossy(&request[..at]).to_ascii_lowercase();
+                let length = head.lines().find_map(|l| l.strip_prefix("content-length:")).unwrap().trim().parse::<usize>().unwrap();
+                if request.len() >= at + 4 + length {
+                    break;
+                }
+            }
+            if stream_started {
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"response.created\"}\n\n").await.unwrap();
+            }
+            let _ = received.send(());
+            let mut byte = [0; 1];
+            let ended = socket.read(&mut byte).await;
+            assert!(matches!(ended, Ok(0) | Err(_)), "the cancelled request must close the underlying connection");
+            let _ = closed.send(());
+        });
+        let dir = std::env::temp_dir().join(format!("auralis-cancel-http-{stream_started}-{}", std::process::id()));
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let line = Line::telling_all(&url, Auth::Key(crate::key::Key::fake("test")), Log::open(&dir, true).unwrap(), http);
+        (line, ready, gone, dir)
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stateless_answer_cancels_while_response_headers_are_pending() {
+        let (line, ready, gone, dir) = silent_http_line(false).await;
+        let answer = line.ask(line.number().unwrap(), json!({"model":"fake", "input":[]}), None).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), ready).await.unwrap().unwrap();
+        drop(answer);
+        tokio::time::timeout(Duration::from_secs(3), gone).await.expect("cancellation must not wait for an HTTP response").unwrap();
+        assert!(line.state.lock().unwrap().told.is_empty());
+        drop(line);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stateless_answer_cancels_while_the_next_stream_chunk_is_pending() {
+        let (line, ready, gone, dir) = silent_http_line(true).await;
+        let mut answer = line.ask(line.number().unwrap(), json!({"model":"fake", "input":[]}), None).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), ready).await.unwrap().unwrap();
+        let created = tokio::time::timeout(Duration::from_secs(3), answer.events.recv()).await.unwrap().unwrap();
+        assert_eq!(created["type"], "response.created");
+        drop(answer);
+        tokio::time::timeout(Duration::from_secs(3), gone).await.expect("cancellation must not wait for another SSE chunk").unwrap();
+        assert!(line.state.lock().unwrap().told.is_empty());
+        drop(line);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
