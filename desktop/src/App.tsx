@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowIcon,
+  ChannelsIcon,
   CloseIcon,
   FolderIcon,
   Logo,
@@ -16,20 +17,24 @@ import {
   SettingsIcon,
   ShieldIcon,
 } from "./Icon";
+import { ProvidersView } from "./ProvidersView";
 import { StatusOrb } from "./StatusOrb";
 import type {
   ConnectionResult,
   LogEntry,
+  ProviderProfile,
+  ProviderProfileInput,
   RuntimeState,
   Settings,
   SettingsUpdate,
   Status,
 } from "./types";
 
-type View = "overview" | "settings" | "logs";
+type View = "overview" | "providers" | "settings" | "logs";
 
 const navItems: Array<{ id: View; label: string; icon: typeof MicIcon }> = [
   { id: "overview", label: "状态", icon: MicIcon },
+  { id: "providers", label: "渠道", icon: ChannelsIcon },
   { id: "settings", label: "设置", icon: SettingsIcon },
   { id: "logs", label: "日志", icon: LogsIcon },
 ];
@@ -148,10 +153,92 @@ export default function App() {
     }
   }
 
-  async function testConnection(): Promise<ConnectionResult> {
-    const result = await invoke<ConnectionResult>("test_connection");
-    setToast(result.message);
-    return result;
+  async function saveProviderProfile(input: ProviderProfileInput) {
+    const wasRunning =
+      status?.state === "listening" || status?.state === "starting";
+    const previousActive = settings?.profiles.find((profile) => profile.current);
+    setBusy(true);
+    setError(null);
+    try {
+      const next = await invoke<Settings>("save_provider_profile", { input });
+      setSettings(next);
+      await refresh();
+      if (wasRunning && previousActive && input.id === previousActive.id) {
+        setToast("渠道配置已保存，正在运行的监听器已应用新配置");
+      } else {
+        setToast("渠道已保存");
+      }
+    } catch (reason) {
+      setError(String(reason));
+      throw reason;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function deleteProviderProfile(id: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      const next = await invoke<Settings>("delete_provider_profile", { id });
+      setSettings(next);
+      await refresh();
+      setToast("渠道已删除");
+    } catch (reason) {
+      setError(String(reason));
+      throw reason;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function activateProviderProfile(id: string) {
+    const wasRunning =
+      status?.state === "listening" || status?.state === "starting";
+    const target = settings?.profiles.find((profile) => profile.id === id);
+    setBusy(true);
+    setError(null);
+    try {
+      const next = await invoke<Settings>("activate_provider_profile", { id });
+      setSettings(next);
+      await refresh();
+      setToast(
+        wasRunning
+          ? `已切换到 ${target?.name ?? next.activeProfileId}，监听器已自动重启`
+          : `已切换到 ${target?.name ?? next.activeProfileId}`,
+      );
+    } catch (reason) {
+      setError(String(reason));
+      await refresh();
+      throw reason;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function testProviderProfile(id: string): Promise<ConnectionResult> {
+    setError(null);
+    try {
+      const result = await invoke<ConnectionResult>("test_provider_profile", { id });
+      setToast(result.message);
+      return result;
+    } catch (reason) {
+      setError(String(reason));
+      throw reason;
+    }
+  }
+
+  async function openChatgptLogin(forceNew: boolean) {
+    setError(null);
+    try {
+      await invoke("open_chatgpt_login", { forceNew });
+      setToast("已打开 ChatGPT 登录窗口，请在浏览器完成授权");
+      window.setTimeout(() => void refresh(), 1600);
+      window.setTimeout(() => void refresh(), 6000);
+    } catch (reason) {
+      setError(String(reason));
+      throw reason;
+    }
   }
 
   async function quit() {
@@ -243,14 +330,28 @@ export default function App() {
           />
         )}
 
+        {view === "providers" && (
+          <ProvidersView
+            settings={settings}
+            status={status}
+            busy={busy}
+            onSave={(input) => saveProviderProfile(input)}
+            onDelete={(id) => deleteProviderProfile(id)}
+            onActivate={(id) => activateProviderProfile(id)}
+            onTest={(id) => testProviderProfile(id)}
+            onOpenLogin={(forceNew) => openChatgptLogin(forceNew)}
+            onOpenTranscriptionSettings={() => setView("settings")}
+          />
+        )}
+
         {view === "settings" && (
           <SettingsView
             settings={settings}
             busy={busy}
             onSave={(update) => saveSettings(update)}
-            onTest={() => testConnection()}
             onOpenRuntime={() => void openRuntime()}
             onOpenSettingsFile={() => void openSettingsFile()}
+            onManageProviders={() => setView("providers")}
           />
         )}
 
@@ -300,7 +401,13 @@ function Overview({
   const state: RuntimeState = status?.state ?? "stopped";
   const running = state === "listening" || state === "starting" || state === "stopping";
   const last = [...logs].slice(-7).reverse();
-  const keyReady = settings?.apiKeySet ?? false;
+  const activeProfile =
+    settings?.profiles.find((profile) => profile.current) ??
+    settings?.profiles[0] ??
+    null;
+  const channelReady = activeProfile?.credentialReady ?? false;
+  const voiceReady = settings?.voiceKeySet ?? false;
+  const ready = channelReady && voiceReady;
 
   return (
     <div className="overview">
@@ -328,25 +435,35 @@ function Overview({
                 {state === "stopping" ? "正在停止" : "停止监听"}
               </button>
             ) : (
-              <button className="primary-button" onClick={() => onAction("start")} disabled={busy || !keyReady}>
+              <button className="primary-button" onClick={() => onAction("start")} disabled={busy || !ready}>
                 <span className="primary-icon">
                   <MicIcon size={19} />
                 </span>
                 开始监听
               </button>
             )}
-            <button className="text-button" onClick={() => onAction("restart")} disabled={busy || !keyReady || state === "stopping"}>
+            <button className="text-button" onClick={() => onAction("restart")} disabled={busy || !ready || state === "stopping"}>
               <RefreshIcon size={17} />
               重新启动
             </button>
           </div>
 
-          {!keyReady && (
-            <button className="inline-warning" onClick={() => onNavigate("settings")}>
-              还没有配置 DeepSeek Key
-              <ArrowIcon size={15} />
-            </button>
-          )}
+          <div className="hero-warnings">
+            {!channelReady && (
+              <button className="inline-warning" onClick={() => onNavigate("providers")}>
+                {activeProfile
+                  ? `当前渠道「${activeProfile.name}」尚未就绪`
+                  : "还没有可用的模型渠道"}
+                <ArrowIcon size={15} />
+              </button>
+            )}
+            {!voiceReady && (
+              <button className="inline-warning" onClick={() => onNavigate("settings")}>
+                语音转写尚未配置 DeepSeek ASR Key
+                <ArrowIcon size={15} />
+              </button>
+            )}
+          </div>
           {status?.error && (
             <div className="runtime-error" role="alert">{status.error}</div>
           )}
@@ -356,7 +473,8 @@ function Overview({
               <ShieldIcon size={15} />
               {status?.elevated ? "管理员权限已就绪" : "管理员权限未就绪"}
             </span>
-            <span>{settings?.model ?? "deepseek-flash"}</span>
+            <span>{activeProfile?.name ?? status?.provider ?? "模型渠道"}</span>
+            <span>{activeProfile?.model ?? status?.model ?? "未配置模型"}</span>
             <span>实操模式</span>
           </div>
         </div>
@@ -402,25 +520,31 @@ function Overview({
         <aside className="signal-side">
           <div className="side-section">
             <div className="side-title">
-              <span>连接</span>
-              <button onClick={() => onNavigate("settings")}>配置</button>
+              <span>操作渠道</span>
+              <button onClick={() => onNavigate("providers")}>切换</button>
             </div>
             <div className="provider-line">
-              <span className="provider-mark">D</span>
+              <span className={`provider-mark ${providerToneClass(activeProfile)}`}>
+                {providerGlyph(activeProfile)}
+              </span>
               <div>
-                <strong>DeepSeek</strong>
-                <span>ASR · 实操执行</span>
+                <strong>{activeProfile?.name ?? "尚未配置"}</strong>
+                <span>
+                  {activeProfile
+                    ? `${authLabel(activeProfile.auth)} · ${protocolLabel(activeProfile.protocol)}`
+                    : "请添加模型渠道"}
+                </span>
               </div>
-              <span className={`ready-dot ${keyReady ? "is-ready" : ""}`} />
+              <span className={`ready-dot ${channelReady ? "is-ready" : ""}`} />
             </div>
             <div className="side-facts">
               <div>
-                <span>Key</span>
-                <strong>{keyReady ? settings?.apiKeyMasked : "未配置"}</strong>
+                <span>渠道凭据</span>
+                <strong>{activeProfile?.credentialLabel ?? "未配置"}</strong>
               </div>
               <div>
-                <span>阈值</span>
-                <strong>{Math.round(status?.threshold ?? settings?.threshold ?? 400)}</strong>
+                <span>语音 ASR</span>
+                <strong>{voiceReady ? settings?.voiceKeyMasked : "未配置"}</strong>
               </div>
             </div>
           </div>
@@ -500,27 +624,49 @@ type SettingsViewProps = {
   settings: Settings | null;
   busy: boolean;
   onSave: (update: SettingsUpdate) => Promise<void>;
-  onTest: () => Promise<ConnectionResult>;
   onOpenRuntime: () => void;
   onOpenSettingsFile: () => void;
+  onManageProviders: () => void;
 };
 
-function SettingsView({ settings, busy, onSave, onTest, onOpenRuntime, onOpenSettingsFile }: SettingsViewProps) {
-  const [draft, setDraft] = useState<SettingsUpdate | null>(null);
-  const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState<ConnectionResult | null>(null);
+type SettingsDraft = {
+  endpointMs: number;
+  threshold: number;
+  preRollMs: number;
+  autoStart: boolean;
+  launchAtLogin: boolean;
+  minimizeToTray: boolean;
+  voiceApiKey: string;
+};
+
+function SettingsView({
+  settings,
+  busy,
+  onSave,
+  onOpenRuntime,
+  onOpenSettingsFile,
+  onManageProviders,
+}: SettingsViewProps) {
+  const [draft, setDraft] = useState<SettingsDraft | null>(null);
 
   useEffect(() => {
     if (!settings) return;
-    const { apiKeySet: _apiKeySet, apiKeyMasked: _apiKeyMasked, ...rest } = settings;
-    setDraft({ ...rest, apiKey: "" });
+    setDraft({
+      endpointMs: settings.endpointMs,
+      threshold: settings.threshold,
+      preRollMs: settings.preRollMs,
+      autoStart: settings.autoStart,
+      launchAtLogin: settings.launchAtLogin,
+      minimizeToTray: settings.minimizeToTray,
+      voiceApiKey: "",
+    });
   }, [settings]);
 
   if (!settings || !draft) {
     return <div className="loading">正在读取设置</div>;
   }
 
-  function set<K extends keyof SettingsUpdate>(key: K, value: SettingsUpdate[K]) {
+  function set<K extends keyof SettingsDraft>(key: K, value: SettingsDraft[K]) {
     setDraft((current) => (current ? { ...current, [key]: value } : current));
   }
 
@@ -528,21 +674,26 @@ function SettingsView({ settings, busy, onSave, onTest, onOpenRuntime, onOpenSet
     event.preventDefault();
     if (!draft) return;
     try {
-      await onSave({ ...draft, apiKey: draft.apiKey?.trim() || null });
+      const { voiceApiKey, ...launcher } = draft;
+      await onSave({
+        ...launcher,
+        voiceApiKey: voiceApiKey.trim() || null,
+      });
     } catch {
       // The parent keeps the error visible and the user's draft intact.
     }
   }
 
-  async function runTest() {
-    setTesting(true);
-    setTestResult(null);
+  async function removeVoiceKey() {
+    if (!draft || !settings?.voiceKeySet) return;
+    if (!window.confirm("确认移除本机保存的 DeepSeek ASR Key？移除后持续监听将无法启动。")) {
+      return;
+    }
     try {
-      setTestResult(await onTest());
-    } catch (reason) {
-      setTestResult({ ok: false, message: String(reason), latencyMs: null });
-    } finally {
-      setTesting(false);
+      const { voiceApiKey: _voiceApiKey, ...launcher } = draft;
+      await onSave({ ...launcher, voiceApiKey: "" });
+    } catch {
+      // The parent exposes the error.
     }
   }
 
@@ -653,33 +804,37 @@ function SettingsView({ settings, busy, onSave, onTest, onOpenRuntime, onOpenSet
         <aside className="settings-side">
           <section className="key-panel">
             <div className="side-title">
-              <span>DeepSeek Key</span>
-              <span className={`ready-dot ${settings.apiKeySet ? "is-ready" : ""}`} />
+              <span>语音转写 · DeepSeek ASR</span>
+              <span className={`ready-dot ${settings.voiceKeySet ? "is-ready" : ""}`} />
             </div>
-            <p>Key 只保存在本机运行目录的 <code>.env</code> 里，不会显示在界面或日志中。</p>
+            <p>
+              持续免按键监听会先用 DeepSeek ASR 把语音转成文字。它与“模型渠道”分别配置；
+              ChatGPT 订阅不包含语音转写。Key 只保存在本机 <code>.env</code> 中，不会显示在日志里。
+            </p>
             <label className="field">
-              <span>{settings.apiKeySet ? "更换 Key" : "粘贴 Key"}</span>
+              <span>{settings.voiceKeySet ? "更换 DeepSeek ASR Key" : "粘贴 DeepSeek ASR Key"}</span>
               <input
                 type="password"
-                value={draft.apiKey ?? ""}
-                placeholder={settings.apiKeySet ? `已保存 ${settings.apiKeyMasked}，留空不修改` : "sk-..."}
-                onChange={(event) => set("apiKey", event.target.value)}
+                value={draft.voiceApiKey}
+                placeholder={settings.voiceKeySet ? `已保存 ${settings.voiceKeyMasked}，留空不修改` : "sk-..."}
+                onChange={(event) => set("voiceApiKey", event.target.value)}
                 autoComplete="off"
                 spellCheck={false}
               />
             </label>
             <div className="key-actions">
-              <button type="button" className="text-button" onClick={() => void runTest()} disabled={testing || !settings.apiKeySet}>
-                {testing ? "正在连接" : "测试连接"}
+              <button type="button" className="text-button" onClick={onManageProviders}>
+                管理模型渠道
+                <ArrowIcon size={15} />
               </button>
-              <span className={settings.apiKeySet ? "key-state is-ready" : "key-state"}>
-                {settings.apiKeySet ? "已配置" : "等待配置"}
+              <span className={settings.voiceKeySet ? "key-state is-ready" : "key-state"}>
+                {settings.voiceKeySet ? "转写已就绪" : "等待配置"}
               </span>
             </div>
-            {testResult && (
-              <div className={`test-result ${testResult.ok ? "is-ok" : "is-bad"}`}>
-                {testResult.message}
-              </div>
+            {settings.voiceKeySet && (
+              <button type="button" className="text-button remove-key-button" onClick={() => void removeVoiceKey()} disabled={busy}>
+                移除已保存的转写 Key
+              </button>
             )}
           </section>
 
@@ -835,4 +990,26 @@ function clock(value: string) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value.slice(0, 8);
   return date.toLocaleTimeString("zh-CN", { hour12: false });
+}
+
+function providerToneClass(profile: ProviderProfile | null) {
+  if (profile?.auth === "chatgpt") return "mark-chatgpt";
+  return profile?.protocol === "deepseek" ? "mark-deepseek" : "mark-openai";
+}
+
+function providerGlyph(profile: ProviderProfile | null) {
+  if (!profile) return "A";
+  if (profile.auth === "chatgpt") return "C";
+  if (profile.protocol === "deepseek") return "D";
+  if (profile.builtIn) return "O";
+  const letter = profile.name.trim().match(/[A-Za-z0-9\u4e00-\u9fff]/)?.[0];
+  return letter ? letter.toUpperCase() : "A";
+}
+
+function authLabel(auth: ProviderProfile["auth"]) {
+  return auth === "chatgpt" ? "ChatGPT 订阅" : "API Key";
+}
+
+function protocolLabel(protocol: ProviderProfile["protocol"]) {
+  return protocol === "openai" ? "OpenAI 协议" : "DeepSeek 协议";
 }

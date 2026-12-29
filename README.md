@@ -22,7 +22,7 @@
 - **Skip the model for exact commands.** Common tab, history, edit, zoom, and allowlisted app commands run directly through the same checked executor.
 - **Stay in command.** Auralis has its own pointer and borrows the system pointer only for the instant of a click. Your click, wheel movement, or key press pauses automation.
 - **Rehearse first.** Without `--execute`, every action is printed and demonstrated without touching the desktop.
-- **One desktop console.** The Auralis desktop app starts, watches, stops, and cleans up the always-on voice stack; closing to the tray keeps listening while explicit exit ends the whole process tree.
+- **One desktop console.** The Auralis desktop app starts, watches, stops, and cleans up the always-on voice stack; closing to the tray keeps listening while explicit exit ends the whole process tree. Manage DeepSeek API, OpenAI API, a ChatGPT plan, and custom compatible channels in one place, then switch the active model with one click.
 
 > [!WARNING]
 > With `--execute`, a language model can operate your PC and may misread the screen. Screenshots go to your chosen provider; with Live, audio and video are streamed while the session is open. Read [Safety](#safety) and [Privacy](#privacy) before enabling execution.
@@ -59,17 +59,29 @@ The always-on workflow launches Auralis with administrator rights, segments spee
 
 ### One-click Windows installer (recommended)
 
-Download `Auralis-Setup-0.2.1-x64.exe` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/DevYangJC/Auralis/releases). The installer includes the desktop console, Rust engine, and Python listener, so normal users do not need to install Python or Rust or start three processes by hand.
+Download `Auralis-Setup-0.2.2-x64.exe` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/DevYangJC/Auralis/releases). The installer includes the desktop console, Rust engine, and Python listener, so normal users do not need to install Python or Rust or start three processes by hand.
 
 ```powershell
-Get-FileHash .\Auralis-Setup-0.2.1-x64.exe -Algorithm SHA256
+Get-FileHash .\Auralis-Setup-0.2.2-x64.exe -Algorithm SHA256
 ```
 
 After checking the hash, run the installer, approve administrator access, and choose an installation folder. It installs for all users by default and creates desktop and Start Menu shortcuts. The first Auralis launch also requests UAC so it can operate elevated windows. If Windows shows SmartScreen because the installer is not Authenticode-signed yet, verify the SHA-256 above and choose **More info → Run anyway**.
 
 ### Desktop console
 
-Use `desktop\README.zh-CN.md` when you want one Windows application instead of separate listener and engine processes. It manages voice settings, status, logs, tray behavior, login startup, and safe process cleanup.
+Use `desktop\README.zh-CN.md` when you want one Windows application instead of separate listener and engine processes. It manages model channels, voice settings, status, logs, tray behavior, login startup, and safe process cleanup.
+
+#### Multiple channels with one-click switching
+
+Open **渠道 (Channels)** in the desktop console to manage:
+
+- **DeepSeek API**, **OpenAI API**, and **ChatGPT plan** presets;
+- custom OpenAI-compatible or DeepSeek-compatible providers with their own name, model, endpoint, and API key;
+- connection testing, a masked credential status, and a clear **一键切换 (Switch)** action.
+
+The active channel is used for model requests. When the listener is running, saving the active channel or switching to another one safely restarts it and applies the generated session configuration. Credentials stay in the local runtime `.env` file with separate environment variables per channel; the UI and logs only receive masked values. ChatGPT credentials stay in the encrypted local engine store.
+
+Speech recognition in the always-on desktop workflow still uses **DeepSeek ASR** and needs `DEEPSEEK_API_KEY`. A ChatGPT subscription covers model requests only and does not replace the transcription key.
 
 ### Always-on DeepSeek voice
 
@@ -108,7 +120,7 @@ Then double-click **`start-auralis.cmd`**. Windows asks for administrator permis
 
 ### Runtime
 
-For normal users, download and run `Auralis-Setup-0.2.1-x64.exe` from [Releases](https://github.com/DevYangJC/Auralis/releases). The installer requests administrator access, supports a custom installation directory, and handles Microsoft Edge WebView2 Runtime through Tauri's standard installer behavior. Uninstall from Windows **Installed apps** or the installed `uninstall.exe`; upgrades and uninstall leave keys, settings, and logs under `%LOCALAPPDATA%\Auralis` and `%APPDATA%\com.auralis.desktop` intact.
+For normal users, download and run `Auralis-Setup-0.2.2-x64.exe` from [Releases](https://github.com/DevYangJC/Auralis/releases). The installer requests administrator access, supports a custom installation directory, and handles Microsoft Edge WebView2 Runtime through Tauri's standard installer behavior. Uninstall from Windows **Installed apps** or the installed `uninstall.exe`; upgrades and uninstall leave keys, settings, and logs under `%LOCALAPPDATA%\Auralis` and `%APPDATA%\com.auralis.desktop` intact.
 
 Advanced users who only need the command-line engine can clone the repository and build `auralis.exe` using the toolchain instructions below. The executable is not code-signed, so Windows may show a warning on first launch.
 
@@ -129,6 +141,7 @@ Advanced users who only need the command-line engine can clone the repository an
 | OpenAI API key | `OPENAI_API_KEY` | Live or hold-to-talk |
 | OpenAI ChatGPT plan | `auralis login` | Typing only; Live and transcription need `OPENAI_API_KEY` as well |
 | DeepSeek | `DEEPSEEK_API_KEY` | Hold-to-talk or always-on voice with DeepSeek ASR; no OpenAI key required |
+| Custom compatible provider | Add it in the desktop console | Model requests use its own protocol, endpoint, and key; always-on desktop speech still uses DeepSeek ASR |
 
 ### Build toolchain
 

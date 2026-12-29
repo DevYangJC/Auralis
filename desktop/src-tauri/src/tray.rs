@@ -55,6 +55,10 @@ fn background_action(app: &tauri::AppHandle, start: bool) {
     let app = app.clone();
     std::thread::spawn(move || {
         let state = app.state::<AppState>();
+        let _guard = state
+            .settings_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if state.exit_phase.load(Ordering::Acquire) != 0 {
             return;
         }

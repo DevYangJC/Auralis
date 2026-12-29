@@ -125,9 +125,26 @@ fn start_locked(
             session.process = None;
         }
     }
-    if crate::settings::read_env_key(&paths.env_file()).is_none() {
-        bail!("请先在设置里填写 DeepSeek API Key");
+    let voice_key =
+        crate::settings::read_env_key_named(&paths.env_file(), crate::settings::DEEPSEEK_KEY_ENV)
+            .context("请先在语音转写设置里填写 DeepSeek ASR API Key")?;
+    let profile = crate::settings::active_profile(settings).map_err(anyhow::Error::msg)?;
+    if !crate::settings::credential_ready(paths, profile) {
+        match profile.auth {
+            crate::settings::ProviderAuth::ApiKey => {
+                bail!("请先为当前渠道「{}」填写 API Key", profile.name);
+            }
+            crate::settings::ProviderAuth::Chatgpt => {
+                bail!("请先在当前渠道「{}」完成 ChatGPT 订阅登录", profile.name);
+            }
+        }
     }
+    let profile_key = match profile.auth {
+        crate::settings::ProviderAuth::ApiKey => {
+            Some(crate::settings::credential_value(paths, profile).map_err(anyhow::Error::msg)?)
+        }
+        crate::settings::ProviderAuth::Chatgpt => None,
+    };
     for path in [&paths.python, &paths.listener_script, &paths.engine] {
         if !path.is_file() {
             bail!("找不到运行所需文件：{}", path.display());
@@ -150,10 +167,6 @@ fn start_locked(
         .args(["--endpoint-ms", &settings.endpoint_ms.to_string()])
         .args(["--threshold", &settings.threshold.to_string()])
         .args(["--pre-roll-ms", &settings.pre_roll_ms.to_string()])
-        .env("AURALIS_ENGINE_PROVIDER", &settings.provider)
-        .env("AURALIS_ENGINE_MODEL", &settings.model)
-        // A saved key wins over a stale key inherited by Explorer.
-        .env_remove("DEEPSEEK_API_KEY")
         .current_dir(&paths.runtime)
         .env("AURALIS_RUNTIME_DIR", &paths.runtime)
         .env("AURALIS_ENGINE", &paths.engine)
@@ -163,6 +176,7 @@ fn start_locked(
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log));
+    configure_profile_environment(&mut command, profile, &voice_key, profile_key.as_deref());
 
     let mut session = child.session.lock().unwrap_or_else(|e| e.into_inner());
     session.generation = session.generation.wrapping_add(1);
@@ -185,6 +199,28 @@ fn start_locked(
     let (app, paths, child) = (app.clone(), paths.clone(), child.clone());
     std::thread::spawn(move || monitor(app, paths, child, generation, &mut tail));
     Ok(started)
+}
+
+fn configure_profile_environment(
+    command: &mut Command,
+    profile: &crate::settings::ProviderProfile,
+    voice_key: &str,
+    profile_key: Option<&str>,
+) {
+    command
+        .env("AURALIS_ENGINE_PROVIDER", &profile.id)
+        .env("AURALIS_ENGINE_MODEL", &profile.model)
+        .env("AURALIS_ENGINE_PROTOCOL", profile.protocol.as_str())
+        .env("AURALIS_ENGINE_AUTH", profile.auth.engine_name())
+        .env("AURALIS_ENGINE_URL", &profile.base_url)
+        .env("AURALIS_ENGINE_KEY_ENV", &profile.api_key_env)
+        .env("AURALIS_ENGINE_NAME", &profile.name)
+        .env_remove(crate::settings::DEEPSEEK_KEY_ENV)
+        .env_remove(&profile.api_key_env)
+        .env(crate::settings::DEEPSEEK_KEY_ENV, voice_key);
+    if let Some(key) = profile_key {
+        command.env(&profile.api_key_env, key);
+    }
 }
 
 pub fn stop(app: &tauri::AppHandle, paths: &Paths, child: &SharedChild) -> Result<Status> {
@@ -259,6 +295,43 @@ pub fn restart(
         stop_locked(app, paths, child).and_then(|_| start_locked(app, paths, child, settings));
     if let Err(error) = &result {
         report_error(app, paths, child, format!("重新启动失败：{error:#}"));
+    }
+    result
+}
+
+pub fn restart_if_running(
+    app: &tauri::AppHandle,
+    paths: &Paths,
+    child: &SharedChild,
+    settings: &crate::settings::SettingsFile,
+) -> Result<Status> {
+    let _operation = child
+        .operation
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let running = {
+        let mut session = child
+            .session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match session.process.as_mut() {
+            Some(process) => process.process.try_wait()?.is_none(),
+            None => false,
+        }
+    };
+    if !running {
+        return Ok(current_status(paths, child));
+    }
+    child.touched.store(true, Ordering::Release);
+    let result =
+        stop_locked(app, paths, child).and_then(|_| start_locked(app, paths, child, settings));
+    if let Err(error) = &result {
+        report_error(
+            app,
+            paths,
+            child,
+            format!("切换渠道后重新启动失败：{error:#}"),
+        );
     }
     result
 }
@@ -658,6 +731,49 @@ mod tests {
             ["12:00:01 second", "12:00:02 third"]
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn listener_uses_saved_credentials_and_keeps_them_out_of_command_arguments() {
+        let profile = crate::settings::ProviderProfile {
+            id: "test-proxy".into(),
+            name: "Test Gateway".into(),
+            protocol: crate::settings::ProviderProtocol::OpenAi,
+            auth: crate::settings::ProviderAuth::ApiKey,
+            model: "test-model".into(),
+            base_url: "https://gateway.example/v1".into(),
+            api_key_env: "AURALIS_KEY_TEST_PROXY".into(),
+            built_in: false,
+        };
+        let mut command = Command::new("unused.exe");
+        command
+            .env(crate::settings::DEEPSEEK_KEY_ENV, "stale-voice-1111")
+            .env(&profile.api_key_env, "stale-profile-2222");
+        configure_profile_environment(
+            &mut command,
+            &profile,
+            "saved-voice-3333",
+            Some("saved-profile-4444"),
+        );
+        for (name, expected) in [
+            (crate::settings::DEEPSEEK_KEY_ENV, "••••3333"),
+            (profile.api_key_env.as_str(), "••••4444"),
+        ] {
+            let value = command
+                .get_envs()
+                .find(|(variable, _)| *variable == name)
+                .and_then(|(_, value)| value)
+                .and_then(std::ffi::OsStr::to_str)
+                .map(crate::settings::mask_key);
+            assert_eq!(value.as_deref(), Some(expected));
+        }
+        assert_eq!(command.get_args().count(), 0);
+        let mut chatgpt = profile;
+        chatgpt.auth = crate::settings::ProviderAuth::Chatgpt;
+        configure_profile_environment(&mut command, &chatgpt, "saved-voice-3333", None);
+        assert!(command.get_envs().any(|(variable, value)| *variable
+            == *chatgpt.api_key_env.as_str()
+            && value.is_none()));
     }
 
     #[test]

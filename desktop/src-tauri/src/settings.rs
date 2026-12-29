@@ -1,16 +1,105 @@
 use crate::paths::Paths;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DEFAULT_PROVIDER: &str = "deepseek";
 pub const DEFAULT_MODEL: &str = "deepseek-flash";
+pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6.1-terra";
+pub const OPENAI_URL: &str = "https://api.openai.com/v1";
+pub const DEEPSEEK_URL: &str = "https://api.deepseek.com";
+pub const DEEPSEEK_KEY_ENV: &str = "DEEPSEEK_API_KEY";
+static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProviderProtocol {
+    #[serde(rename = "openai")]
+    OpenAi,
+    #[serde(rename = "deepseek")]
+    DeepSeek,
+}
+
+impl ProviderProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::DeepSeek => "deepseek",
+        }
+    }
+
+    fn default_url(self) -> &'static str {
+        match self {
+            Self::OpenAi => OPENAI_URL,
+            Self::DeepSeek => DEEPSEEK_URL,
+        }
+    }
+
+    fn default_model(self) -> &'static str {
+        match self {
+            Self::OpenAi => DEFAULT_OPENAI_MODEL,
+            Self::DeepSeek => DEFAULT_MODEL,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProviderAuth {
+    #[serde(rename = "apiKey")]
+    ApiKey,
+    #[serde(rename = "chatgpt")]
+    Chatgpt,
+}
+
+impl ProviderAuth {
+    pub fn engine_name(self) -> &'static str {
+        match self {
+            Self::ApiKey => "api_key",
+            Self::Chatgpt => "chatgpt",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderProfile {
+    pub id: String,
+    pub name: String,
+    pub protocol: ProviderProtocol,
+    pub auth: ProviderAuth,
+    pub model: String,
+    pub base_url: String,
+    pub api_key_env: String,
+    #[serde(default)]
+    pub built_in: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderProfileView {
+    pub id: String,
+    pub name: String,
+    pub protocol: ProviderProtocol,
+    pub auth: ProviderAuth,
+    pub model: String,
+    pub base_url: String,
+    pub api_key_env: String,
+    pub built_in: bool,
+    pub current: bool,
+    pub credential_ready: bool,
+    pub credential_label: String,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SettingsFile {
+    pub active_profile_id: String,
+    #[serde(default)]
+    pub profiles: Vec<ProviderProfile>,
+    // Kept for settings-file compatibility and for status readers.
     pub provider: String,
     pub model: String,
     pub endpoint_ms: u64,
@@ -23,9 +112,17 @@ pub struct SettingsFile {
 
 impl Default for SettingsFile {
     fn default() -> Self {
+        let profiles = default_profiles();
+        let active = profiles
+            .iter()
+            .find(|profile| profile.id == DEFAULT_PROVIDER)
+            .cloned()
+            .unwrap_or_else(|| profiles[0].clone());
         Self {
-            provider: DEFAULT_PROVIDER.into(),
-            model: DEFAULT_MODEL.into(),
+            active_profile_id: active.id.clone(),
+            provider: active.id,
+            model: active.model.clone(),
+            profiles,
             endpoint_ms: 600,
             threshold: 400,
             pre_roll_ms: 300,
@@ -39,8 +136,8 @@ impl Default for SettingsFile {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsView {
-    pub provider: String,
-    pub model: String,
+    pub active_profile_id: String,
+    pub profiles: Vec<ProviderProfileView>,
     pub endpoint_ms: u64,
     pub threshold: u64,
     pub pre_roll_ms: u64,
@@ -48,37 +145,198 @@ pub struct SettingsView {
     pub launch_at_login: bool,
     pub minimize_to_tray: bool,
     pub hotkey: String,
-    pub api_key_set: bool,
-    pub api_key_masked: String,
+    pub voice_key_set: bool,
+    pub voice_key_masked: String,
+    pub transcription_provider: String,
     pub runtime_dir: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsUpdate {
-    pub provider: String,
-    pub model: String,
     pub endpoint_ms: u64,
     pub threshold: u64,
     pub pre_roll_ms: u64,
     pub auto_start: bool,
     pub launch_at_login: bool,
     pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub voice_api_key: Option<String>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderProfileInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    pub protocol: ProviderProtocol,
+    pub auth: ProviderAuth,
+    pub model: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+}
+
+fn default_profiles() -> Vec<ProviderProfile> {
+    vec![
+        ProviderProfile {
+            id: "deepseek".into(),
+            name: "DeepSeek".into(),
+            protocol: ProviderProtocol::DeepSeek,
+            auth: ProviderAuth::ApiKey,
+            model: DEFAULT_MODEL.into(),
+            base_url: DEEPSEEK_URL.into(),
+            api_key_env: DEEPSEEK_KEY_ENV.into(),
+            built_in: true,
+        },
+        ProviderProfile {
+            id: "openai".into(),
+            name: "OpenAI API".into(),
+            protocol: ProviderProtocol::OpenAi,
+            auth: ProviderAuth::ApiKey,
+            model: DEFAULT_OPENAI_MODEL.into(),
+            base_url: OPENAI_URL.into(),
+            api_key_env: "OPENAI_API_KEY".into(),
+            built_in: true,
+        },
+        ProviderProfile {
+            id: "chatgpt".into(),
+            name: "ChatGPT 订阅".into(),
+            protocol: ProviderProtocol::OpenAi,
+            auth: ProviderAuth::Chatgpt,
+            model: DEFAULT_OPENAI_MODEL.into(),
+            base_url: OPENAI_URL.into(),
+            api_key_env: "AURALIS_KEY_CHATGPT".into(),
+            built_in: true,
+        },
+    ]
 }
 
 pub fn load(paths: &Paths) -> SettingsFile {
-    let Ok(text) = fs::read_to_string(&paths.settings_file) else {
+    let Some(text) = fs::read_to_string(&paths.settings_file).ok() else {
         return SettingsFile::default();
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    let parsed = serde_json::from_str::<SettingsFile>(&text).unwrap_or_default();
+    normalize_file(parsed)
+}
+
+fn normalize_file(mut file: SettingsFile) -> SettingsFile {
+    let migrating_legacy = file.profiles.is_empty();
+    if migrating_legacy {
+        file.profiles = default_profiles();
+        let legacy_provider = file.provider.trim().to_ascii_lowercase();
+        let legacy_model = file.model.trim();
+        if let Some(profile) = file.profiles.iter_mut().find(|p| p.id == legacy_provider) {
+            if valid_model(legacy_model) {
+                profile.model = legacy_model.to_string();
+            }
+            file.active_profile_id = legacy_provider;
+        } else {
+            file.active_profile_id = DEFAULT_PROVIDER.into();
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut seen_env = HashSet::new();
+    file.profiles.retain_mut(|profile| {
+        if !valid_profile_id(&profile.id) || !seen.insert(profile.id.clone()) {
+            return false;
+        }
+        normalize_profile(profile);
+        seen_env.insert(profile.api_key_env.clone())
+    });
+    if file.profiles.is_empty() {
+        file.profiles = default_profiles();
+    }
+    if !file
+        .profiles
+        .iter()
+        .any(|profile| profile.id == file.active_profile_id)
+    {
+        file.active_profile_id = file
+            .profiles
+            .iter()
+            .find(|profile| profile.id == DEFAULT_PROVIDER)
+            .map(|profile| profile.id.clone())
+            .unwrap_or_else(|| file.profiles[0].id.clone());
+    }
+    let (provider, model) = {
+        let active = active_profile(&file).expect("normalized active profile");
+        (active.id.clone(), active.model.clone())
+    };
+    file.provider = provider;
+    file.model = model;
+    file
+}
+
+fn normalize_profile(profile: &mut ProviderProfile) {
+    profile.id = profile.id.trim().to_ascii_lowercase();
+    profile.name = clean_or(&profile.name, default_name(&profile.id));
+    profile.model = if valid_model(profile.model.trim()) {
+        profile.model.trim().to_string()
+    } else {
+        profile.protocol.default_model().into()
+    };
+    if profile.auth == ProviderAuth::Chatgpt {
+        profile.protocol = ProviderProtocol::OpenAi;
+        profile.base_url = OPENAI_URL.into();
+    } else if normalize_base_url(&profile.base_url, profile.protocol, profile.auth).is_err() {
+        profile.base_url = profile.protocol.default_url().into();
+    } else {
+        profile.base_url =
+            normalize_base_url(&profile.base_url, profile.protocol, profile.auth).unwrap();
+    }
+    profile.api_key_env = env_for_id(&profile.id);
+    profile.built_in = matches!(profile.id.as_str(), "deepseek" | "openai" | "chatgpt");
+}
+
+fn default_name(id: &str) -> String {
+    match id {
+        "deepseek" => "DeepSeek".into(),
+        "openai" => "OpenAI API".into(),
+        "chatgpt" => "ChatGPT 订阅".into(),
+        _ => id.into(),
+    }
+}
+
+fn clean_or(value: &str, fallback: impl Into<String>) -> String {
+    let value = value.trim();
+    if value.is_empty() || !valid_single_line(value, 160) {
+        fallback.into()
+    } else {
+        value.to_string()
+    }
 }
 
 pub fn view(paths: &Paths, file: &SettingsFile) -> SettingsView {
-    let key = read_env_key(&paths.env_file());
+    let voice_key = read_env_key_named(&paths.env_file(), DEEPSEEK_KEY_ENV);
+    let profiles = file
+        .profiles
+        .iter()
+        .map(|profile| {
+            let (ready, label) = credential_status(paths, profile);
+            ProviderProfileView {
+                id: profile.id.clone(),
+                name: profile.name.clone(),
+                protocol: profile.protocol,
+                auth: profile.auth,
+                model: profile.model.clone(),
+                base_url: profile.base_url.clone(),
+                api_key_env: profile.api_key_env.clone(),
+                built_in: profile.built_in,
+                current: profile.id == file.active_profile_id,
+                credential_ready: ready,
+                credential_label: label,
+            }
+        })
+        .collect();
     SettingsView {
-        provider: file.provider.clone(),
-        model: file.model.clone(),
+        active_profile_id: file.active_profile_id.clone(),
+        profiles,
         endpoint_ms: file.endpoint_ms,
         threshold: file.threshold,
         pre_roll_ms: file.pre_roll_ms,
@@ -86,19 +344,47 @@ pub fn view(paths: &Paths, file: &SettingsFile) -> SettingsView {
         launch_at_login: file.launch_at_login,
         minimize_to_tray: file.minimize_to_tray,
         hotkey: "voice".into(),
-        api_key_set: key.is_some(),
-        api_key_masked: key.as_deref().map(mask_key).unwrap_or_default(),
+        voice_key_set: voice_key.is_some(),
+        voice_key_masked: voice_key.as_deref().map(mask_key).unwrap_or_default(),
+        transcription_provider: "DeepSeek ASR".into(),
         runtime_dir: paths.runtime.display().to_string(),
     }
 }
 
-pub fn save(paths: &Paths, update: SettingsUpdate) -> Result<SettingsView> {
-    if update.provider.trim() != DEFAULT_PROVIDER {
-        bail!("当前桌面版只接入了 DeepSeek");
+pub fn ensure_file(paths: &Paths) -> Result<()> {
+    if !paths.settings_file.is_file() {
+        write_json(&paths.settings_file, &SettingsFile::default())?;
     }
-    if update.model.trim().is_empty() {
-        bail!("模型名称不能为空");
+    Ok(())
+}
+
+pub fn save_launcher(paths: &Paths, update: SettingsUpdate) -> Result<SettingsView> {
+    validate_launcher(&update)?;
+    let mut file = normalize_file(load_for_update(paths)?);
+    let login_changed = file.launch_at_login != update.launch_at_login;
+    file.endpoint_ms = update.endpoint_ms;
+    file.threshold = update.threshold;
+    file.pre_roll_ms = update.pre_roll_ms;
+    file.auto_start = update.auto_start;
+    file.launch_at_login = update.launch_at_login;
+    file.minimize_to_tray = update.minimize_to_tray;
+
+    if let Some(key) = update.voice_api_key.as_deref() {
+        if key.trim().is_empty() {
+            remove_env_keys(&paths.env_file(), &[DEEPSEEK_KEY_ENV])?;
+        } else {
+            validate_api_key(key)?;
+            write_env_keys(&paths.env_file(), &[(DEEPSEEK_KEY_ENV, key.trim())])?;
+        }
     }
+    write_json(&paths.settings_file, &file)?;
+    if login_changed {
+        set_launch_at_login(file.launch_at_login)?;
+    }
+    Ok(view(paths, &file))
+}
+
+fn validate_launcher(update: &SettingsUpdate) -> Result<()> {
     if !(100..=3000).contains(&update.endpoint_ms) {
         bail!("分句等待需要在 100–3000 毫秒之间");
     }
@@ -108,76 +394,457 @@ pub fn save(paths: &Paths, update: SettingsUpdate) -> Result<SettingsView> {
     if !(0..=2000).contains(&update.pre_roll_ms) {
         bail!("前置缓冲需要在 0–2000 毫秒之间");
     }
+    Ok(())
+}
 
-    let file = SettingsFile {
-        provider: update.provider.trim().to_lowercase(),
-        model: update.model.trim().to_string(),
-        endpoint_ms: update.endpoint_ms,
-        threshold: update.threshold,
-        pre_roll_ms: update.pre_roll_ms,
-        auto_start: update.auto_start,
-        launch_at_login: update.launch_at_login,
-        minimize_to_tray: update.minimize_to_tray,
+pub fn save_profile(paths: &Paths, input: ProviderProfileInput) -> Result<SettingsView> {
+    let name = required_single_line(&input.name, "渠道名称", 64)?;
+    let model = required_single_line(&input.model, "模型名称", 160)?;
+    if !valid_model(&model) {
+        bail!("模型名称不能包含空白字符");
+    }
+    let base_url = normalize_base_url(&input.base_url, input.protocol, input.auth)?;
+    if input.auth == ProviderAuth::Chatgpt
+        && input
+            .api_key
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty())
+    {
+        bail!("ChatGPT 订阅渠道不使用 API Key，请通过 ChatGPT 登录授权");
+    }
+
+    if let Some(key) = input
+        .api_key
+        .as_deref()
+        .filter(|key| !key.trim().is_empty())
+    {
+        validate_api_key(key)?;
+    }
+    let mut file = normalize_file(load_for_update(paths)?);
+    let is_edit = input.id.as_deref().is_some_and(|id| !id.trim().is_empty());
+    let (index, id, api_key_env, built_in) = if is_edit {
+        let id = input.id.as_deref().unwrap().trim();
+        require_profile_id(id)?;
+        let index = file
+            .profiles
+            .iter()
+            .position(|profile| profile.id == id)
+            .with_context(|| format!("找不到渠道：{id}"))?;
+        let current = &file.profiles[index];
+        (
+            index,
+            current.id.clone(),
+            current.api_key_env.clone(),
+            current.built_in,
+        )
+    } else {
+        let id = generate_profile_id(&name, &file.profiles)?;
+        (usize::MAX, id.clone(), env_for_id(&id), false)
     };
 
-    if let Some(key) = update.api_key.as_deref() {
-        write_env_key(&paths.env_file(), key.trim())?;
+    if file
+        .profiles
+        .iter()
+        .enumerate()
+        .any(|(other, profile)| other != index && profile.name.eq_ignore_ascii_case(&name))
+    {
+        bail!("渠道名称已存在，请换一个名称");
     }
+
+    let mut profile = ProviderProfile {
+        id,
+        name,
+        protocol: input.protocol,
+        auth: input.auth,
+        model,
+        base_url,
+        api_key_env,
+        built_in,
+    };
+    if profile.auth == ProviderAuth::Chatgpt {
+        profile.protocol = ProviderProtocol::OpenAi;
+        profile.base_url = OPENAI_URL.into();
+    }
+
+    if input.clear_api_key {
+        remove_env_keys(&paths.env_file(), &[profile.api_key_env.as_str()])?;
+    } else if let Some(key) = input.api_key.as_deref() {
+        if !key.trim().is_empty() && profile.auth == ProviderAuth::ApiKey {
+            write_env_keys(
+                &paths.env_file(),
+                &[(profile.api_key_env.as_str(), key.trim())],
+            )?;
+        }
+    }
+
+    if index == usize::MAX {
+        file.profiles.push(profile);
+    } else {
+        file.profiles[index] = profile;
+    }
+    sync_active(&mut file);
     write_json(&paths.settings_file, &file)?;
-    set_launch_at_login(file.launch_at_login)?;
     Ok(view(paths, &file))
 }
 
-pub fn read_env_key(path: &Path) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
-    for line in text.lines() {
-        let Some((name, value)) = line.split_once('=') else {
-            continue;
+pub fn delete_profile(paths: &Paths, id: &str) -> Result<SettingsView> {
+    require_profile_id(id)?;
+    let mut file = normalize_file(load_for_update(paths)?);
+    if file.profiles.len() <= 1 {
+        bail!("至少需要保留一个模型渠道");
+    }
+    if file.active_profile_id == id {
+        bail!("当前渠道不能删除，请先切换到其他渠道");
+    }
+    let index = file
+        .profiles
+        .iter()
+        .position(|profile| profile.id == id)
+        .with_context(|| format!("找不到渠道：{id}"))?;
+    let removed = file.profiles.remove(index);
+    let env_still_used = file
+        .profiles
+        .iter()
+        .any(|profile| profile.api_key_env == removed.api_key_env);
+    if !env_still_used && removed.api_key_env != DEEPSEEK_KEY_ENV {
+        remove_env_keys(&paths.env_file(), &[removed.api_key_env.as_str()])?;
+    }
+    sync_active(&mut file);
+    write_json(&paths.settings_file, &file)?;
+    Ok(view(paths, &file))
+}
+
+pub fn activate_profile(paths: &Paths, id: &str) -> Result<SettingsView> {
+    require_profile_id(id)?;
+    let mut file = normalize_file(load_for_update(paths)?);
+    if !file.profiles.iter().any(|profile| profile.id == id) {
+        bail!("找不到渠道：{id}");
+    }
+    file.active_profile_id = id.to_string();
+    sync_active(&mut file);
+    write_json(&paths.settings_file, &file)?;
+    Ok(view(paths, &file))
+}
+
+fn sync_active(file: &mut SettingsFile) {
+    if let Some(active) = file
+        .profiles
+        .iter()
+        .find(|profile| profile.id == file.active_profile_id)
+    {
+        file.provider = active.id.clone();
+        file.model = active.model.clone();
+    }
+}
+
+fn load_for_update(paths: &Paths) -> Result<SettingsFile> {
+    let text = match fs::read_to_string(&paths.settings_file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SettingsFile::default());
+        }
+        Err(error) => return Err(error).context("无法读取设置文件"),
+    };
+    serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("设置文件格式不正确，请修复后重试"))
+}
+
+fn required_single_line(value: &str, label: &str, max: usize) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        bail!("{label}不能为空");
+    }
+    if !valid_single_line(value, max) {
+        bail!("{label}需要是 {max} 个字符以内的单行文本");
+    }
+    Ok(value.to_string())
+}
+
+fn valid_single_line(value: &str, max: usize) -> bool {
+    value.chars().count() <= max && !value.chars().any(|c| c.is_control())
+}
+
+fn valid_model(value: &str) -> bool {
+    !value.is_empty() && valid_single_line(value, 160) && !value.chars().any(char::is_whitespace)
+}
+
+fn normalize_base_url(
+    value: &str,
+    protocol: ProviderProtocol,
+    auth: ProviderAuth,
+) -> Result<String> {
+    let value = value.trim();
+    let value = if value.is_empty() {
+        protocol.default_url()
+    } else {
+        value
+    };
+    let value = value.trim_end_matches('/');
+    if value.is_empty()
+        || value.len() > 512
+        || value
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        bail!("接口地址格式不正确");
+    }
+    let url = reqwest::Url::parse(value).map_err(|_| anyhow::anyhow!("接口地址格式不正确"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        bail!("接口地址需要以 http:// 或 https:// 开头");
+    }
+    if !url.username().is_empty() || value.contains('@') {
+        bail!("接口地址不能包含用户名或密码");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        bail!("接口地址不能包含查询参数或片段");
+    }
+    if auth == ProviderAuth::Chatgpt {
+        if protocol != ProviderProtocol::OpenAi || value != OPENAI_URL {
+            bail!("ChatGPT 订阅仅支持 OpenAI 官方地址 {OPENAI_URL}");
+        }
+    }
+    Ok(value.to_string())
+}
+
+fn valid_profile_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 32
+        && bytes[0].is_ascii_lowercase()
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'_' || *byte == b'-'
+        })
+        && id != "live"
+}
+
+fn require_profile_id(id: &str) -> Result<()> {
+    if !valid_profile_id(id) {
+        bail!("渠道 ID 格式不正确");
+    }
+    Ok(())
+}
+
+fn generate_profile_id(name: &str, profiles: &[ProviderProfile]) -> Result<String> {
+    let mut slug = String::new();
+    let mut separator = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if separator && !slug.is_empty() && slug.len() < 26 {
+                slug.push('-');
+            }
+            separator = false;
+            if slug.len() < 26 {
+                slug.push(ch.to_ascii_lowercase());
+            }
+        } else {
+            separator = true;
+        }
+    }
+    let mut base = slug.trim_matches('-').to_string();
+    if base.is_empty()
+        || !base.as_bytes()[0].is_ascii_lowercase()
+        || matches!(base.as_str(), "live" | "openai" | "deepseek" | "chatgpt")
+    {
+        base = if base.is_empty() {
+            "provider".into()
+        } else {
+            format!("provider-{base}")
         };
-        if name.trim() == "DEEPSEEK_API_KEY" {
-            let value = value.trim().trim_matches('"').trim_matches('\'');
-            if !value.is_empty() {
-                return Some(value.to_string());
+    }
+    base.truncate(26);
+    let taken: HashSet<&str> = profiles.iter().map(|profile| profile.id.as_str()).collect();
+    let taken_env: HashSet<&str> = profiles
+        .iter()
+        .map(|profile| profile.api_key_env.as_str())
+        .collect();
+    if !taken.contains(base.as_str()) && !taken_env.contains(env_for_id(&base).as_str()) {
+        return Ok(base);
+    }
+    for number in 2..=99_999 {
+        let candidate = format!("{base}-{number}");
+        if !taken.contains(candidate.as_str())
+            && !taken_env.contains(env_for_id(&candidate).as_str())
+        {
+            return Ok(candidate);
+        }
+    }
+    bail!("渠道数量过多，请先删除不再使用的渠道")
+}
+
+fn env_for_id(id: &str) -> String {
+    match id {
+        "deepseek" => DEEPSEEK_KEY_ENV.into(),
+        "openai" => "OPENAI_API_KEY".into(),
+        _ => format!("AURALIS_KEY_{}", id.to_ascii_uppercase().replace('-', "_")),
+    }
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        && !name.to_ascii_lowercase().starts_with("sk")
+}
+
+fn validate_api_key(key: &str) -> Result<()> {
+    let key = key.trim();
+    if key.len() < 4
+        || key.len() > 4096
+        || key
+            .chars()
+            .any(|character| !character.is_ascii_graphic() || matches!(character, '"' | '\''))
+    {
+        bail!("API Key 格式看起来不正确");
+    }
+    Ok(())
+}
+
+pub fn active_profile(file: &SettingsFile) -> Result<&ProviderProfile, String> {
+    file.profiles
+        .iter()
+        .find(|profile| profile.id == file.active_profile_id)
+        .ok_or_else(|| "当前模型渠道不存在，请在桌面端重新选择".into())
+}
+
+pub fn find_profile<'a>(file: &'a SettingsFile, id: &str) -> Result<&'a ProviderProfile, String> {
+    require_profile_id(id).map_err(|error| error.to_string())?;
+    file.profiles
+        .iter()
+        .find(|profile| profile.id == id)
+        .ok_or_else(|| format!("找不到模型渠道：{id}"))
+}
+
+pub fn credential_ready(paths: &Paths, profile: &ProviderProfile) -> bool {
+    match profile.auth {
+        ProviderAuth::ApiKey => {
+            read_env_key_named(&paths.env_file(), &profile.api_key_env).is_some()
+        }
+        ProviderAuth::Chatgpt => chatgpt_credential_ready(),
+    }
+}
+
+pub fn credential_value(paths: &Paths, profile: &ProviderProfile) -> Result<String, String> {
+    read_env_key_named(&paths.env_file(), &profile.api_key_env)
+        .ok_or_else(|| format!("渠道「{}」尚未配置 API Key", profile.name))
+}
+
+fn credential_status(paths: &Paths, profile: &ProviderProfile) -> (bool, String) {
+    match profile.auth {
+        ProviderAuth::ApiKey => match read_env_key_named(&paths.env_file(), &profile.api_key_env) {
+            Some(key) => (true, mask_key(&key)),
+            None => (false, "未配置 API Key".into()),
+        },
+        ProviderAuth::Chatgpt => {
+            if chatgpt_credential_ready() {
+                (true, "已检测到 ChatGPT 登录凭据".into())
+            } else {
+                (false, "等待 ChatGPT 登录".into())
             }
         }
     }
-    None
+}
+
+pub fn chatgpt_credential_path() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .map(|home| home.join(".auralis").join("chatgpt.dat"))
+}
+
+pub fn chatgpt_credential_ready() -> bool {
+    chatgpt_credential_path()
+        .and_then(|path| fs::metadata(path).ok())
+        .is_some_and(|metadata| metadata.is_file() && metadata.len() > 16)
+}
+
+pub fn read_env_key_named(path: &Path, variable: &str) -> Option<String> {
+    if !valid_env_name(variable) {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    let (_, value) = text
+        .lines()
+        .filter_map(env_assignment)
+        .filter(|(name, _)| *name == variable)
+        .last()?;
+    let value = value.trim();
+    let value = ['"', '\'']
+        .iter()
+        .find_map(|quote| value.strip_prefix(*quote)?.strip_suffix(*quote))
+        .unwrap_or(value);
+    validate_api_key(value).ok()?;
+    Some(value.to_string())
+}
+
+fn env_assignment(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim_start_matches('\u{feff}').trim();
+    if line.starts_with('#') {
+        return None;
+    }
+    let line = line.strip_prefix("export ").unwrap_or(line);
+    let (name, value) = line.split_once('=')?;
+    Some((name.trim(), value))
 }
 
 pub fn mask_key(key: &str) -> String {
-    let tail: String = key.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    if key.chars().count() <= 4 {
+        return "••••".into();
+    }
+    let tail: String = key
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     if tail.len() < 4 {
         "••••".into()
-    } else {
+    } else if key.starts_with("sk-") {
         format!("sk-••••{tail}")
+    } else {
+        format!("••••{tail}")
     }
 }
 
-fn write_env_key(path: &Path, key: &str) -> Result<()> {
-    if key.is_empty() {
-        if path.exists() {
-            let lines = fs::read_to_string(path)?
-                .lines()
-                .filter(|line| !line.trim().starts_with("DEEPSEEK_API_KEY="))
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            write_atomic(path, &(lines.join("\n") + "\n"))?;
+fn write_env_keys(path: &Path, updates: &[(&str, &str)]) -> Result<()> {
+    for (name, value) in updates {
+        if !valid_env_name(name) {
+            bail!("环境变量名称不正确");
         }
+        validate_api_key(value)?;
+    }
+    let names: HashSet<&str> = updates.iter().map(|(name, _)| *name).collect();
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error).context("无法读取凭据文件"),
+    };
+    let mut lines: Vec<String> = text
+        .lines()
+        .filter(|line| env_assignment(line).is_none_or(|(name, _)| !names.contains(name)))
+        .map(str::to_string)
+        .collect();
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    for (name, value) in updates {
+        lines.push(format!("{name}={}", value.trim()));
+    }
+    write_atomic(path, &(lines.join("\n") + "\n"))
+}
+
+fn remove_env_keys(path: &Path, names: &[&str]) -> Result<()> {
+    if !path.exists() {
         return Ok(());
     }
-    if key.len() < 12 || key.contains(char::is_whitespace) {
-        bail!("DeepSeek Key 格式看起来不正确");
-    }
-    let mut lines = fs::read_to_string(path)
-        .unwrap_or_default()
+    let remove: HashSet<&str> = names.iter().copied().collect();
+    let lines: Vec<String> = fs::read_to_string(path)?
         .lines()
+        .filter(|line| env_assignment(line).is_none_or(|(name, _)| !remove.contains(name)))
         .map(str::to_string)
-        .filter(|line| !line.trim().starts_with("DEEPSEEK_API_KEY="))
-        .collect::<Vec<_>>();
-    if !lines.last().is_some_and(|line| line.is_empty()) {
-        lines.push(String::new());
-    }
-    lines.push(format!("DEEPSEEK_API_KEY={key}"));
+        .collect();
     write_atomic(path, &(lines.join("\n") + "\n"))
 }
 
@@ -190,17 +857,36 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 
 fn write_atomic(path: &Path, text: &str) -> Result<()> {
-    let temp = path.with_extension("tmp");
-    let mut file = fs::File::create(&temp).with_context(|| format!("cannot write {}", temp.display()))?;
-    file.write_all(text.as_bytes())?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let serial = NEXT_WRITE.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("{}.{serial}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .with_context(|| format!("cannot write {}", temp.display()))?;
+    let result = (|| {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    })();
     drop(file);
-    fs::rename(&temp, path).with_context(|| format!("cannot replace {}", path.display()))?;
-    Ok(())
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp);
+        return Err(error).context("无法写入设置或凭据文件");
+    }
+    let result =
+        fs::rename(&temp, path).with_context(|| format!("cannot replace {}", path.display()));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 fn set_launch_at_login(enabled: bool) -> Result<()> {
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
     use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
 
     let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
         .create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
@@ -216,6 +902,420 @@ fn set_launch_at_login(enabled: bool) -> Result<()> {
                 .context("cannot remove Auralis from login items")?;
         }
     }
-    let _ = KEY_SET_VALUE;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn fixture() -> Paths {
+        let dir = std::env::temp_dir().join(format!(
+            "auralis-settings-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Paths {
+            root: dir.clone(),
+            runtime: dir.clone(),
+            listener_script: dir.join("listener.py"),
+            python: dir.join("python.exe"),
+            engine: dir.join("auralis.exe"),
+            settings_file: dir.join("settings.json"),
+        }
+    }
+
+    #[test]
+    fn legacy_settings_migrate_without_losing_the_saved_deepseek_key() {
+        let paths = fixture();
+        fs::write(
+            &paths.settings_file,
+            r#"{"provider":"deepseek","model":"deepseek-custom","endpointMs":700,"threshold":500,"preRollMs":200,"autoStart":false,"launchAtLogin":false,"minimizeToTray":true}"#,
+        )
+        .unwrap();
+        write_env_keys(
+            &paths.env_file(),
+            &[(DEEPSEEK_KEY_ENV, "sk-existing-123456")],
+        )
+        .unwrap();
+
+        let settings = load(&paths);
+        let rendered = view(&paths, &settings);
+        assert_eq!(rendered.active_profile_id, "deepseek");
+        assert_eq!(rendered.profiles.len(), 3);
+        assert_eq!(
+            rendered
+                .profiles
+                .iter()
+                .find(|profile| profile.current)
+                .unwrap()
+                .model,
+            "deepseek-custom"
+        );
+        assert!(rendered.voice_key_set);
+        assert_eq!(rendered.voice_key_masked, "sk-••••3456");
+        assert!(rendered.profiles[0].credential_ready);
+        assert_eq!(rendered.endpoint_ms, 700);
+        assert!(
+            !serde_json::to_string(&rendered)
+                .unwrap()
+                .contains("sk-existing-123456")
+        );
+        fs::remove_dir_all(paths.runtime).unwrap();
+    }
+
+    #[test]
+    fn profile_keys_are_isolated_masked_and_other_env_lines_survive() {
+        let paths = fixture();
+        fs::write(&paths.env_file(), "# keep me\nOTHER=value\n").unwrap();
+        let first = save_profile(
+            &paths,
+            ProviderProfileInput {
+                id: None,
+                name: "My Proxy".into(),
+                protocol: ProviderProtocol::OpenAi,
+                auth: ProviderAuth::ApiKey,
+                model: "vision-model".into(),
+                base_url: "https://proxy.example/v1/".into(),
+                api_key: Some("proxy-secret-9999".into()),
+                clear_api_key: false,
+            },
+        )
+        .unwrap();
+        let created = first.profiles.last().unwrap();
+        assert_eq!(created.id, "my-proxy");
+        assert_eq!(created.api_key_env, "AURALIS_KEY_MY_PROXY");
+        assert_eq!(created.base_url, "https://proxy.example/v1");
+        assert_eq!(created.credential_label, "••••9999");
+        let env = fs::read_to_string(paths.env_file()).unwrap();
+        assert!(env.contains("# keep me\nOTHER=value\n"));
+        assert!(env.contains("AURALIS_KEY_MY_PROXY=proxy-secret-9999"));
+
+        write_env_keys(&paths.env_file(), &[(DEEPSEEK_KEY_ENV, "ds-secret-7777")]).unwrap();
+        let saved = save_launcher(
+            &paths,
+            SettingsUpdate {
+                endpoint_ms: 650,
+                threshold: 420,
+                pre_roll_ms: 250,
+                auto_start: true,
+                launch_at_login: false,
+                minimize_to_tray: true,
+                voice_api_key: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.voice_key_masked, "••••7777");
+        let env = fs::read_to_string(paths.env_file()).unwrap();
+        assert!(env.contains("AURALIS_KEY_MY_PROXY=proxy-secret-9999"));
+        assert!(!serde_json::to_string(&saved).unwrap().contains("secret"));
+        fs::remove_dir_all(paths.runtime).unwrap();
+    }
+
+    #[test]
+    fn active_and_last_profiles_are_protected_and_deletion_only_removes_owned_secret() {
+        let paths = fixture();
+        let settings = save_profile(
+            &paths,
+            ProviderProfileInput {
+                id: None,
+                name: "Team Gateway".into(),
+                protocol: ProviderProtocol::OpenAi,
+                auth: ProviderAuth::ApiKey,
+                model: "team-model".into(),
+                base_url: "https://gateway.example/v1".into(),
+                api_key: Some("team-secret-8888".into()),
+                clear_api_key: false,
+            },
+        )
+        .unwrap();
+        let id = settings.profiles.last().unwrap().id.clone();
+        assert!(delete_profile(&paths, "deepseek").is_err());
+        assert!(activate_profile(&paths, &id).is_ok());
+        write_env_keys(
+            &paths.env_file(),
+            &[(DEEPSEEK_KEY_ENV, "voice-secret-5555")],
+        )
+        .unwrap();
+        let after = delete_profile(&paths, "deepseek").unwrap();
+        assert_eq!(after.active_profile_id, id);
+        assert!(read_env_key_named(&paths.env_file(), DEEPSEEK_KEY_ENV).is_some());
+        assert!(delete_profile(&paths, &id).is_err());
+        activate_profile(&paths, "openai").unwrap();
+        let after = delete_profile(&paths, &id).unwrap();
+        assert!(after.profiles.iter().all(|profile| profile.id != id));
+        assert!(read_env_key_named(&paths.env_file(), "AURALIS_KEY_TEAM_GATEWAY").is_none());
+
+        let mut single = SettingsFile::default();
+        single.profiles.truncate(1);
+        write_json(&paths.settings_file, &single).unwrap();
+        assert!(
+            delete_profile(&paths, "deepseek")
+                .unwrap_err()
+                .to_string()
+                .contains("至少")
+        );
+        fs::remove_dir_all(paths.runtime).unwrap();
+    }
+
+    #[test]
+    fn chatgpt_plan_is_restricted_to_the_official_openai_endpoint() {
+        let paths = fixture();
+        for (protocol, url) in [
+            (ProviderProtocol::OpenAi, "https://proxy.example/v1"),
+            (ProviderProtocol::DeepSeek, OPENAI_URL),
+        ] {
+            let error = save_profile(
+                &paths,
+                ProviderProfileInput {
+                    id: None,
+                    name: "Restricted".into(),
+                    protocol,
+                    auth: ProviderAuth::Chatgpt,
+                    model: DEFAULT_OPENAI_MODEL.into(),
+                    base_url: url.into(),
+                    api_key: None,
+                    clear_api_key: false,
+                },
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("ChatGPT"));
+        }
+        assert!(
+            save_profile(
+                &paths,
+                ProviderProfileInput {
+                    id: None,
+                    name: "ChatGPT Plus".into(),
+                    protocol: ProviderProtocol::OpenAi,
+                    auth: ProviderAuth::Chatgpt,
+                    model: DEFAULT_OPENAI_MODEL.into(),
+                    base_url: OPENAI_URL.into(),
+                    api_key: None,
+                    clear_api_key: false,
+                },
+            )
+            .is_ok()
+        );
+        fs::remove_dir_all(paths.runtime).unwrap();
+    }
+
+    #[test]
+    fn unsafe_ids_and_urls_are_rejected_before_writing() {
+        let paths = fixture();
+        write_json(&paths.settings_file, &SettingsFile::default()).unwrap();
+        let original = fs::read_to_string(&paths.settings_file).unwrap();
+        let result = save_profile(
+            &paths,
+            ProviderProfileInput {
+                id: None,
+                name: "Injected".into(),
+                protocol: ProviderProtocol::OpenAi,
+                auth: ProviderAuth::ApiKey,
+                model: "model\n[provider.bad]".into(),
+                base_url: "https://example.com/?key=value".into(),
+                api_key: None,
+                clear_api_key: false,
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&paths.settings_file).unwrap(), original);
+        for id in [
+            "",
+            "../bad",
+            "Upper",
+            "a.b",
+            "live",
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        ] {
+            assert!(!valid_profile_id(id), "id should be rejected: {id}");
+        }
+        fs::remove_dir_all(paths.runtime).unwrap();
+    }
+
+    #[test]
+    fn legacy_openai_selection_and_model_survive_migration() {
+        let paths = fixture();
+        fs::write(
+            &paths.settings_file,
+            r#"{"provider":"openai","model":"legacy-openai","threshold":450}"#,
+        )
+        .unwrap();
+        let settings = load(&paths);
+        assert_eq!(settings.active_profile_id, "openai");
+        assert_eq!(settings.provider, "openai");
+        assert_eq!(settings.model, "legacy-openai");
+        assert_eq!(settings.threshold, 450);
+        fs::remove_dir_all(paths.runtime).unwrap();
+    }
+
+    #[test]
+    fn custom_profiles_cannot_borrow_builtin_keys_or_collide_with_slug_env_names() {
+        let paths = fixture();
+        let mut file = SettingsFile::default();
+        let mut profile = file.profiles[1].clone();
+        profile.id = "team_proxy".into();
+        profile.name = "Existing Gateway".into();
+        profile.api_key_env = DEEPSEEK_KEY_ENV.into();
+        file.profiles.push(profile);
+        write_json(&paths.settings_file, &file).unwrap();
+        write_env_keys(
+            &paths.env_file(),
+            &[
+                (DEEPSEEK_KEY_ENV, "fixture-voice-1234"),
+                ("AURALIS_KEY_TEAM_PROXY", "fixture-existing-5678"),
+            ],
+        )
+        .unwrap();
+        let normalized = load(&paths);
+        assert_eq!(
+            find_profile(&normalized, "team_proxy").unwrap().api_key_env,
+            "AURALIS_KEY_TEAM_PROXY"
+        );
+        let updated = save_profile(
+            &paths,
+            ProviderProfileInput {
+                id: None,
+                name: "Team Proxy".into(),
+                protocol: ProviderProtocol::OpenAi,
+                auth: ProviderAuth::ApiKey,
+                model: "proxy-model".into(),
+                base_url: OPENAI_URL.into(),
+                api_key: Some("fixture-new-9012".into()),
+                clear_api_key: false,
+            },
+        )
+        .unwrap();
+        let created = updated.profiles.last().unwrap();
+        assert_eq!(created.id, "team-proxy-2");
+        assert_eq!(created.api_key_env, "AURALIS_KEY_TEAM_PROXY_2");
+        assert_eq!(updated.profiles[0].credential_label, "••••1234");
+        assert_eq!(updated.profiles[3].credential_label, "••••5678");
+        assert_eq!(created.credential_label, "••••9012");
+        delete_profile(&paths, "team_proxy").unwrap();
+        assert!(read_env_key_named(&paths.env_file(), DEEPSEEK_KEY_ENV).is_some());
+        assert!(read_env_key_named(&paths.env_file(), "AURALIS_KEY_TEAM_PROXY_2").is_some());
+        fs::remove_dir_all(paths.runtime).unwrap();
+    }
+
+    #[test]
+    fn empty_profile_keys_preserve_credentials_and_explicit_clear_removes_them() {
+        let paths = fixture();
+        write_json(&paths.settings_file, &SettingsFile::default()).unwrap();
+        write_env_keys(
+            &paths.env_file(),
+            &[("OPENAI_API_KEY", "fixture-existing-1234")],
+        )
+        .unwrap();
+        let mut input = ProviderProfileInput {
+            id: Some("openai".into()),
+            name: "OpenAI API".into(),
+            protocol: ProviderProtocol::OpenAi,
+            auth: ProviderAuth::ApiKey,
+            model: DEFAULT_OPENAI_MODEL.into(),
+            base_url: OPENAI_URL.into(),
+            api_key: None,
+            clear_api_key: false,
+        };
+        for key in [None, Some(String::new())] {
+            input.api_key = key;
+            assert!(save_profile(&paths, input.clone()).unwrap().profiles[1].credential_ready);
+        }
+        let original = fs::read(paths.env_file()).unwrap();
+        input.clear_api_key = true;
+        input.api_key = Some("invalid\nkey".into());
+        assert!(save_profile(&paths, input.clone()).is_err());
+        assert_eq!(fs::read(paths.env_file()).unwrap(), original);
+        input.api_key = None;
+        assert!(!save_profile(&paths, input).unwrap().profiles[1].credential_ready);
+        fs::remove_dir_all(paths.runtime).unwrap();
+    }
+
+    #[test]
+    fn env_updates_handle_bom_export_and_duplicates_without_removing_other_lines() {
+        let paths = fixture();
+        fs::write(
+            paths.env_file(),
+            "\u{feff}# preserved\nexport OPENAI_API_KEY='fixture-old-1111'\nOTHER=value\nOPENAI_API_KEY=fixture-latest-2222\n# OPENAI_API_KEY=comment\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_env_key_named(&paths.env_file(), "OPENAI_API_KEY")
+                .as_deref()
+                .map(mask_key),
+            Some("••••2222".into())
+        );
+        write_env_keys(
+            &paths.env_file(),
+            &[("OPENAI_API_KEY", "fixture-saved-3333")],
+        )
+        .unwrap();
+        let text = fs::read_to_string(paths.env_file()).unwrap();
+        assert!(text.starts_with("\u{feff}# preserved\n"));
+        assert!(text.contains("OTHER=value\n"));
+        assert!(text.contains("# OPENAI_API_KEY=comment\n"));
+        assert_eq!(
+            text.lines()
+                .filter_map(env_assignment)
+                .filter(|(name, _)| *name == "OPENAI_API_KEY")
+                .count(),
+            1
+        );
+        remove_env_keys(&paths.env_file(), &["OPENAI_API_KEY"]).unwrap();
+        assert!(read_env_key_named(&paths.env_file(), "OPENAI_API_KEY").is_none());
+        assert!(
+            fs::read_to_string(paths.env_file())
+                .unwrap()
+                .contains("OTHER=value")
+        );
+        fs::remove_dir_all(paths.runtime).unwrap();
+    }
+
+    #[test]
+    fn invalid_settings_or_env_files_are_not_silently_overwritten() {
+        let paths = fixture();
+        fs::write(&paths.settings_file, b"{invalid").unwrap();
+        assert!(activate_profile(&paths, "openai").is_err());
+        assert_eq!(fs::read(&paths.settings_file).unwrap(), b"{invalid");
+        write_json(&paths.settings_file, &SettingsFile::default()).unwrap();
+        fs::write(paths.env_file(), [0xff, 0xfe, 0xfd]).unwrap();
+        assert!(write_env_keys(&paths.env_file(), &[("OPENAI_API_KEY", "fixture-1234")]).is_err());
+        assert_eq!(fs::read(paths.env_file()).unwrap(), [0xff, 0xfe, 0xfd]);
+        fs::remove_dir_all(paths.runtime).unwrap();
+    }
+
+    #[test]
+    fn unsafe_command_ids_urls_and_model_names_are_rejected() {
+        let paths = fixture();
+        write_json(&paths.settings_file, &SettingsFile::default()).unwrap();
+        let original = fs::read(&paths.settings_file).unwrap();
+        for id in ["../profile", "profile.toml", "a\nb", "live"] {
+            assert!(activate_profile(&paths, id).is_err());
+            assert!(delete_profile(&paths, id).is_err());
+            assert!(find_profile(&load(&paths), id).is_err());
+        }
+        for url in [
+            "file:///tmp/config",
+            "https://user:password@example.com/v1",
+            "https://example.com/v1?key=private",
+            "https://example.com/v1#fragment",
+            "https://example.com/\u{0}",
+        ] {
+            assert!(
+                normalize_base_url(url, ProviderProtocol::OpenAi, ProviderAuth::ApiKey).is_err()
+            );
+        }
+        assert!(!valid_model("model with spaces"));
+        assert!(!valid_model("model\ninjection"));
+        assert_eq!(fs::read(&paths.settings_file).unwrap(), original);
+        assert_eq!(mask_key("1234"), "••••");
+        assert_eq!(mask_key("短"), "••••");
+        assert!(validate_api_key("非ASCII凭据").is_err());
+        fs::remove_dir_all(paths.runtime).unwrap();
+    }
 }

@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 from typing import Optional
+import unicodedata
 from urllib.parse import urlsplit
 import wave
 
@@ -1119,10 +1120,327 @@ def _terminate_child(child):
         child.wait(timeout=5)
 
 
-def _desktop_engine_config(model):
+_PROVIDER_ID = re.compile(r'^[a-z0-9][a-z0-9_-]{0,31}$')
+_ENV_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+_DEFAULT_PROVIDER_URLS = {
+    'openai': 'https://api.openai.com/v1',
+    'deepseek': 'https://api.deepseek.com',
+}
+_DEFAULT_PROVIDER_MODELS = {
+    'openai': 'gpt-6.1-terra',
+    'deepseek': 'deepseek-flash',
+}
+_DEFAULT_PROVIDER_KEYS = {
+    'openai': 'OPENAI_API_KEY',
+    'deepseek': 'DEEPSEEK_API_KEY',
+}
+_OPENAI_URL = 'https://api.openai.com/v1'
+
+
+def _engine_profile_from_env():
+    """Read and validate one secret-free provider profile from the desktop."""
+    env = os.environ
+    provider = env.get('AURALIS_ENGINE_PROVIDER', 'deepseek')
+    new_keys = (
+        'AURALIS_ENGINE_PROVIDER',
+        'AURALIS_ENGINE_MODEL',
+        'AURALIS_ENGINE_PROTOCOL',
+        'AURALIS_ENGINE_AUTH',
+        'AURALIS_ENGINE_URL',
+        'AURALIS_ENGINE_KEY_ENV',
+        'AURALIS_ENGINE_NAME',
+    )
+    model_value = env.get('AURALIS_ENGINE_MODEL')
+    if not any(key in env for key in new_keys):
+        return None
+    if not _PROVIDER_ID.fullmatch(provider) or provider == 'live':
+        raise ValueError('AURALIS_ENGINE_PROVIDER must be a safe provider id')
+
+    protocol = (
+        env.get(
+            'AURALIS_ENGINE_PROTOCOL',
+            provider if provider in _DEFAULT_PROVIDER_URLS else '',
+        )
+    )
+    if protocol not in _DEFAULT_PROVIDER_URLS:
+        raise ValueError(
+            'AURALIS_ENGINE_PROTOCOL must be "openai" or "deepseek"'
+        )
+
+    if model_value is None:
+        model = _DEFAULT_PROVIDER_MODELS[protocol]
+    else:
+        model = model_value
+        if (
+            not model
+            or len(model) > 160
+            or any(
+                character.isspace() or _unsafe_text_character(character)
+                for character in model
+            )
+        ):
+            raise ValueError('AURALIS_ENGINE_MODEL must be one non-empty model name')
+
+    auth = env.get('AURALIS_ENGINE_AUTH', 'api_key')
+    if auth not in {'api_key', 'chatgpt'}:
+        raise ValueError('AURALIS_ENGINE_AUTH must be "api_key" or "chatgpt"')
+
+    url = env.get('AURALIS_ENGINE_URL', _DEFAULT_PROVIDER_URLS[protocol])
+    url = url.rstrip('/')
+    if (
+        not url
+        or len(url) > 512
+        or not url.startswith(('https://', 'http://'))
+        or '\\' in url
+        or any(
+            character.isspace() or _unsafe_text_character(character)
+            for character in url
+        )
+    ):
+        raise ValueError('AURALIS_ENGINE_URL must be a valid http(s) URL')
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+        hostname = parsed.hostname
+    except ValueError:
+        raise ValueError('AURALIS_ENGINE_URL must be a valid http(s) URL') from None
+    if (
+        parsed.scheme not in {'http', 'https'}
+        or not parsed.netloc
+        or not hostname
+        or port == 0
+        or '@' in parsed.netloc
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError('AURALIS_ENGINE_URL must be a valid http(s) URL')
+    if auth == 'chatgpt' and (protocol != 'openai' or url != _OPENAI_URL):
+        raise ValueError(
+            'ChatGPT subscription requires the official OpenAI API URL'
+        )
+
+    key_env = env.get('AURALIS_ENGINE_KEY_ENV', _DEFAULT_PROVIDER_KEYS[protocol])
+    if (
+        not _ENV_NAME.fullmatch(key_env)
+        or key_env.lower().startswith('sk')
+    ):
+        raise ValueError('AURALIS_ENGINE_KEY_ENV must be an environment variable name')
+
+    name = env.get('AURALIS_ENGINE_NAME', provider)
+    if (
+        not name.strip()
+        or len(name) > 80
+        or any(_unsafe_text_character(character) for character in name)
+    ):
+        raise ValueError('AURALIS_ENGINE_NAME must be a short single-line name')
+    return {
+        'provider': provider,
+        'protocol': protocol,
+        'auth': auth,
+        'model': model,
+        'url': url,
+        'key_env': key_env,
+        'name': name,
+    }
+
+
+def _unsafe_text_character(character):
+    return unicodedata.category(character) in {'Cc', 'Cf', 'Cs'}
+
+
+_TOML_KEY_TOKEN = r'''(?:[A-Za-z0-9_-]+|"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*')'''
+_TOML_DOTTED_NAME = rf'{_TOML_KEY_TOKEN}(?:\s*\.\s*{_TOML_KEY_TOKEN})*'
+
+
+def _toml_name_tokens(name):
+    tokens = []
+    for match in re.finditer(_TOML_KEY_TOKEN, name):
+        token = match.group()
+        if token.startswith('"'):
+            token = re.sub(
+                r'\\U([0-9A-Fa-f]{8})',
+                lambda escape: chr(int(escape.group(1), 16)),
+                token,
+            )
+            token = json.loads(token)
+        elif token.startswith("'"):
+            token = token[1:-1]
+        tokens.append(token)
+    return tuple(tokens)
+
+
+def _toml_statements(text):
+    statements = []
+    start = 0
+    position = 0
+    quote = None
+    depth = 0
+    while position < len(text):
+        character = text[position]
+        if quote:
+            if quote.startswith('"') and character == '\\':
+                position += 2
+                continue
+            if text.startswith(quote, position):
+                if len(quote) == 3:
+                    while position < len(text) and text[position] == quote[0]:
+                        position += 1
+                else:
+                    position += 1
+                quote = None
+                continue
+        elif character == '#':
+            newline = text.find('\n', position)
+            position = len(text) if newline == -1 else newline
+            continue
+        elif character in "\"'":
+            quote = character * (3 if text.startswith(character * 3, position) else 1)
+            position += len(quote)
+            continue
+        elif character in '[{':
+            depth += 1
+        elif character in ']}':
+            depth -= 1
+        if character == '\n' and quote is None and depth == 0:
+            statements.append(text[start:position + 1])
+            start = position + 1
+        position += 1
+    if quote or depth:
+        raise ValueError('Engine settings contain an unfinished TOML value')
+    if start < len(text):
+        statements.append(text[start:] + '\n')
+    return statements
+
+
+def _toml_table_name(line):
+    stripped = line.strip()
+    if not stripped or stripped.startswith('#'):
+        return None
+    match = re.fullmatch(
+        rf'\[\s*({_TOML_DOTTED_NAME})\s*\]\s*(?:#.*)?',
+        stripped,
+    )
+    if not match:
+        return None
+    return _toml_name_tokens(match.group(1))
+
+
+def _toml_key(line):
+    match = re.match(
+        rf'^\s*({_TOML_KEY_TOKEN})\s*=',
+        line,
+    )
+    return _toml_name_tokens(match.group(1))[0] if match else None
+
+
+def _table_bounds(lines, table_name):
+    start = None
+    end = None
+    for index, line in enumerate(lines):
+        name = _toml_table_name(line)
+        if name is None:
+            continue
+        if start is not None and end is None:
+            end = index
+        matches = name == table_name
+        if len(name) == len(table_name) == 2 and name[0] == table_name[0] == 'provider':
+            matches = name[1].strip().lower() == table_name[1]
+        if matches:
+            if start is not None:
+                raise ValueError('Engine settings define the selected TOML table twice')
+            start = index + 1
+    return (start, end if end is not None else len(lines)) if start is not None else (None, None)
+
+
+def _replace_model_provider(lines, provider):
+    start, end = _table_bounds(lines, ('model',))
+    value_line = f'provider = {json.dumps(provider, ensure_ascii=False)}\n'
+    if start is None:
+        return ['[model]\n', value_line, '\n'] + lines
+    body = []
+    inserted = False
+    for line in lines[start:end]:
+        if _toml_key(line) == 'provider':
+            if not inserted:
+                body.append(value_line)
+                inserted = True
+        else:
+            body.append(line if line.endswith('\n') else line + '\n')
+    if not inserted:
+        body.insert(0, value_line)
+    return lines[:start] + body + lines[end:]
+
+
+def _replace_provider_section(lines, profile):
+    table_name = ('provider', profile['provider'])
+    start, end = _table_bounds(lines, table_name)
+    controlled = {
+        'api',
+        'auth',
+        'model',
+        'url',
+        'key_env',
+        'live',
+        'transcribe',
+    }
+    incompatible = {'tier'} if profile['protocol'] == 'deepseek' else {
+        'show_press',
+        'halves',
+    }
+    values = {
+        'api': profile['protocol'],
+        'auth': profile['auth'],
+        'model': profile['model'],
+        'url': profile['url'],
+        'key_env': profile['key_env'],
+        'live': '',
+        'transcribe': 'deepseek',
+    }
+    if start is None:
+        if profile['provider'] in _DEFAULT_PROVIDER_URLS:
+            header = f'[provider.{profile["provider"]}]\n'
+        else:
+            header = (
+                f'[provider.{json.dumps(profile["provider"], ensure_ascii=False)}]\n'
+            )
+        body = [
+            f'{name} = {json.dumps(value, ensure_ascii=False)}\n'
+            for name, value in values.items()
+        ]
+        prefix = lines
+        if prefix and not prefix[-1].endswith('\n'):
+            prefix = prefix[:-1] + [prefix[-1] + '\n']
+        return prefix + ['\n', header] + body
+
+    body = []
+    for line in lines[start:end]:
+        key = _toml_key(line)
+        if key in controlled or key in incompatible:
+            continue
+        normalized = line if line.endswith('\n') else line + '\n'
+        legacy_keep = re.match(
+            r'''^(\s*["']?keep_tokens["']?\s*=\s*)(?:18000|18_000)(?=\s|#|$)''',
+            normalized,
+        )
+        if profile['protocol'] == 'deepseek' and legacy_keep:
+            # Earlier releases shipped 18,000 as the DeepSeek default,
+            # which reset a task after only a few screenshots. Update only
+            # that exact generated default; explicit budgets stay untouched.
+            normalized = (
+                legacy_keep.group(1)
+                + '64000'
+                + normalized[legacy_keep.end():]
+            )
+        body.append(normalized)
+    body.extend(
+        f'{name} = {json.dumps(value, ensure_ascii=False)}\n'
+        for name, value in values.items()
+    )
+    return lines[:start] + body + lines[end:]
+
+
+def _desktop_engine_config(profile):
     """Make a session copy; never overwrite the user's engine settings."""
-    if not model or any(character.isspace() for character in model):
-        raise ValueError('AURALIS_ENGINE_MODEL must be one non-empty model name')
     candidates = (
         RUNTIME / 'settings.toml',
         RUNTIME / 'defaults' / 'settings.toml',
@@ -1132,66 +1450,25 @@ def _desktop_engine_config(model):
     if source is None:
         raise RuntimeError('Cannot find the engine defaults for the desktop session')
     text = source.read_text(encoding='utf-8-sig')
-    lines = text.splitlines(keepends=True)
-    start = end = None
-    for index, line in enumerate(lines):
-        header = re.match(r'^\s*\[([^\]]+)\]\s*(?:#.*)?$', line.strip())
-        if not header:
-            continue
-        name = re.sub(r'''[\s"']''', '', header.group(1))
-        if start is not None:
-            end = index
-            break
-        if name == 'provider.deepseek':
-            start = index + 1
-    updates = {'model': model, 'live': ''}
-    if start is None:
-        prefix = text.rstrip() + '\n\n[provider.deepseek]\n'
-        result = prefix + ''.join(
-            f'{name} = {json.dumps(value, ensure_ascii=False)}\n'
-            for name, value in updates.items()
-        )
-    else:
-        end = len(lines) if end is None else end
-        body = []
-        for line in lines[start:end]:
-            match = re.match(r'''^\s*["']?(model|live)["']?\s*=''', line)
-            legacy_keep = re.match(
-                r'''^(\s*["']?keep_tokens["']?\s*=\s*)(?:18000|18_000)(?=\s|#|$)''',
-                line,
-            )
-            if match:
-                name = match.group(1)
-                body.append(f'{name} = {json.dumps(updates.pop(name), ensure_ascii=False)}\n')
-            elif legacy_keep:
-                # Earlier releases shipped 18,000 as the DeepSeek default,
-                # which reset the task after only a few screenshots. Update
-                # only that exact generated default; explicit custom budgets
-                # and the user's own settings file stay untouched.
-                body.append(legacy_keep.group(1) + '64000' + line[legacy_keep.end():])
-            else:
-                body.append(line if line.endswith('\n') else line + '\n')
-        body.extend(
-            f'{name} = {json.dumps(value, ensure_ascii=False)}\n'
-            for name, value in updates.items()
-        )
-        result = ''.join(lines[:start] + body + lines[end:])
+    lines = _toml_statements(text)
+    lines = _replace_provider_section(lines, profile)
+    lines = _replace_model_provider(lines, profile['provider'])
+    result = ''.join(lines)
     # The engine validates the resulting TOML before executing anything.
     config = RUNTIME / 'desktop.engine.toml'
     temporary = config.with_suffix('.tmp')
+    RUNTIME.mkdir(parents=True, exist_ok=True)
     temporary.write_text(result, encoding='utf-8')
     temporary.replace(config)
     return config
 
 
 def engine_command():
-    provider = os.environ.get('AURALIS_ENGINE_PROVIDER', 'deepseek').strip().lower()
-    if provider != 'deepseek':
-        raise ValueError('The continuous listener currently supports DeepSeek only')
+    profile = _engine_profile_from_env()
+    provider = profile['provider'] if profile else 'deepseek'
     command = [str(ENGINE), 'run', '--start', '--execute', '--provider', provider]
-    model = os.environ.get('AURALIS_ENGINE_MODEL')
-    if model is not None:
-        command.extend(['--config', str(_desktop_engine_config(model.strip()))])
+    if profile is not None:
+        command.extend(['--config', str(_desktop_engine_config(profile))])
     return command
 
 
@@ -1224,13 +1501,23 @@ def main(argv=None):
             dropped_audio_blocks = 0
             try:
                 STOP.unlink(missing_ok=True)
+                status_profile = _engine_profile_from_env() or {
+                    'provider': 'deepseek',
+                    'protocol': 'deepseek',
+                    'auth': 'api_key',
+                    'model': 'deepseek-flash',
+                    'name': 'DeepSeek',
+                }
                 write_status(
                     state='starting',
                     pid=os.getpid(),
                     started_at=now_iso(),
                     session_id=int(os.environ.get('AURALIS_SESSION_ID', '0')),
-                    provider='deepseek',
-                    model=os.environ.get('AURALIS_ENGINE_MODEL', 'deepseek-flash'),
+                    provider=status_profile['provider'],
+                    provider_name=status_profile['name'],
+                    protocol=status_profile['protocol'],
+                    auth=status_profile['auth'],
+                    model=status_profile['model'],
                     execute=True,
                     last_event='监听器启动中',
                     error=None,
@@ -1368,7 +1655,12 @@ def main(argv=None):
                     dtype='int16',
                     callback=callback,
                 ):
-                    log(f'LISTENING: {device["name"]}, {rate} Hz; execute mode')
+                    log(
+                        f'LISTENING: {device["name"]}, {rate} Hz; execute mode; '
+                        f'provider={status_profile["provider"]} '
+                        f'protocol={status_profile["protocol"]} '
+                        f'auth={status_profile["auth"]}'
+                    )
                     log(
                         f'Speak normally; pause about {args.endpoint_ms / 1000:.1f} '
                         'seconds to submit. Say 停止监听 to exit.'

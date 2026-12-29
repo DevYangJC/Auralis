@@ -4,7 +4,18 @@
 
 持续监听模式让 Auralis 在 Windows 上免按键工作：麦克风在本地持续采集，检测到讲话并停顿约 0.6 秒后，将语音片段发送给 DeepSeek ASR；识别文字通过标准输入交给 `auralis.exe run --start --execute`，进入实操模式并驱动鼠标与键盘。
 
-这一流程只使用 DeepSeek，不需要 OpenAI key。联网会产生 DeepSeek 转写与模型调用费用。
+持续监听中的语音识别固定使用 DeepSeek ASR，因此始终需要 `DEEPSEEK_API_KEY`。操作模型则可以在桌面控制台的 **渠道** 页面选择 DeepSeek API、OpenAI API、ChatGPT 订阅或自定义兼容渠道；不用桌面端独立运行时默认仍使用 DeepSeek。联网会产生对应转写与模型调用费用。
+
+## 桌面端多渠道切换
+
+从安装包启动 Auralis 后，打开左侧 **渠道** 页面：
+
+1. 在 DeepSeek、OpenAI、ChatGPT 订阅模板中选择，或添加自定义 OpenAI / DeepSeek 兼容渠道。
+2. 填写模型、接口地址和 API Key；ChatGPT 订阅点击登录按钮完成本地授权。
+3. 点击 **一键切换** 设为当前操作渠道。监听器运行期间，桌面端会自动安全停止并重启监听器，把新渠道写入本次会话配置。
+4. 在 **设置** 页单独填写 DeepSeek ASR Key。ChatGPT 订阅只覆盖模型请求，不包含持续监听需要的语音转写。
+
+桌面端会把渠道配置写成 `desktop.engine.toml` 会话副本，不改写你的 `settings.toml`；Key 仍保存在本机 runtime 的 `.env` 中，界面与日志只显示掩码。以下独立运行步骤适合没有安装桌面端、直接使用仓库运行监听器的情况。
 
 > [!IMPORTANT]
 > 持续监听默认以管理员权限启动并启用 `--execute`。语音指令会实际控制鼠标和键盘，因此请先阅读 [README 中的安全说明](README.zh-CN.md#安全)，在重要任务前保存工作。

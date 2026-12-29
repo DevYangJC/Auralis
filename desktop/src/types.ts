@@ -29,9 +29,26 @@ export type Status = {
   error: string | null;
 };
 
-export type Settings = {
-  provider: string;
+export type ProviderProtocol = "openai" | "deepseek";
+export type ProviderAuth = "apiKey" | "chatgpt";
+
+export type ProviderProfile = {
+  id: string;
+  name: string;
+  protocol: ProviderProtocol;
+  auth: ProviderAuth;
   model: string;
+  baseUrl: string;
+  apiKeyEnv: string;
+  builtIn: boolean;
+  current: boolean;
+  credentialReady: boolean;
+  credentialLabel: string;
+};
+
+export type Settings = {
+  activeProfileId: string;
+  profiles: ProviderProfile[];
   endpointMs: number;
   threshold: number;
   preRollMs: number;
@@ -39,13 +56,31 @@ export type Settings = {
   launchAtLogin: boolean;
   minimizeToTray: boolean;
   hotkey: string;
-  apiKeySet: boolean;
-  apiKeyMasked: string;
+  voiceKeySet: boolean;
+  voiceKeyMasked: string;
+  transcriptionProvider: "DeepSeek ASR";
   runtimeDir: string;
 };
 
-export type SettingsUpdate = Omit<Settings, "apiKeySet" | "apiKeyMasked" | "runtimeDir"> & {
+export type SettingsUpdate = {
+  endpointMs: number;
+  threshold: number;
+  preRollMs: number;
+  autoStart: boolean;
+  launchAtLogin: boolean;
+  minimizeToTray: boolean;
+  voiceApiKey?: string | null;
+};
+
+export type ProviderProfileInput = {
+  id?: string | null;
+  name: string;
+  protocol: ProviderProtocol;
+  auth: ProviderAuth;
+  model: string;
+  baseUrl: string;
   apiKey?: string | null;
+  clearApiKey?: boolean;
 };
 
 export type LogEntry = {

@@ -1,13 +1,13 @@
 # Auralis 桌面控制台
 
-Auralis Desktop 把持续监听、语音设置、状态观察和进程治理收进一个 Tauri 2 应用。你不再需要分别打开 Python 监听器、Rust 引擎和日志窗口；主窗口关闭后会收进系统托盘，托盘里的“退出”才结束麦克风和引擎。
+Auralis Desktop 把多渠道模型管理、持续监听、语音设置、状态观察和进程治理收进一个 Tauri 2 应用。你不再需要分别打开 Python 监听器、Rust 引擎和日志窗口；主窗口关闭后会收进系统托盘，托盘里的“退出”才结束麦克风和引擎。
 
 ## 下载与安装
 
-从 [GitHub Releases](https://github.com/DevYangJC/Auralis/releases) 下载 `Auralis-Setup-0.2.1-x64.exe` 和 `SHA256SUMS.txt`，在 PowerShell 中核对 SHA-256 后运行安装器：
+从 [GitHub Releases](https://github.com/DevYangJC/Auralis/releases) 下载 `Auralis-Setup-0.2.2-x64.exe` 和 `SHA256SUMS.txt`，在 PowerShell 中核对 SHA-256 后运行安装器：
 
 ```powershell
-Get-FileHash .\Auralis-Setup-0.2.1-x64.exe -Algorithm SHA256
+Get-FileHash .\Auralis-Setup-0.2.2-x64.exe -Algorithm SHA256
 ```
 
 安装器要求管理员权限，默认按“所有用户”安装，并可选择目标目录。它自带 Rust 引擎、Python 3.12 监听运行时、WebView2 安装策略以及桌面和开始菜单快捷方式。首次启动应用时 Windows 还会请求 UAC。当前安装包未做 Authenticode 代码签名，SmartScreen 提示时请先核对哈希，再选择“更多信息 → 仍要运行”。
@@ -16,11 +16,24 @@ Get-FileHash .\Auralis-Setup-0.2.1-x64.exe -Algorithm SHA256
 
 ## 界面
 
-主界面保持 Aurora Obsidian 语言：深夜蓝底、极光青呼吸、香槟金执行态。左侧是状态、设置、日志；中央是状态核心球、最后一句转写、ASR 与端到端耗时、麦克风噪声底、PID 和事件轨迹。
+主界面保持 Aurora Obsidian 语言：深夜蓝底、极光青呼吸、香槟金执行态。左侧是状态、渠道、设置与日志；中央是状态核心球、最后一句转写、ASR 与端到端耗时、麦克风噪声底、PID 和事件轨迹。
+
+## 模型渠道
+
+**渠道** 页面负责操作模型的路由，不只是一个 Key 输入框：
+
+- 内置 DeepSeek API、OpenAI API 和 ChatGPT 订阅模板，默认提供可编辑的模型 ID；
+- 可添加任意 OpenAI 兼容或 DeepSeek 兼容渠道，独立设置名称、模型、接口地址和 API Key；
+- 每个渠道可单独测试连接；卡片会显示掩码凭据、模型、接口主机和就绪状态；
+- 点击 **一键切换** 设为当前渠道。监听器正在运行时，保存当前渠道或切换渠道会先安全停止旧进程，再按新配置重启一次；
+- 当前渠道与最后一个渠道受保护，不能误删；删除其他渠道时只移除它独占的本地 Key。
+
+ChatGPT 订阅渠道通过 **打开 ChatGPT 登录** 调用引擎的浏览器授权流程，凭据保存在 `%USERPROFILE%\.auralis\chatgpt.dat`，由 Windows DPAPI 保护。订阅只用于模型请求；桌面端持续语音仍需要独立的 DeepSeek ASR Key，并在 **设置 → 语音转写** 中管理。
 
 ## 桌面行为
 
 - **持续监听**：启动后直接说话，自然停顿后提交，不再依赖按住 F8。
+- **渠道切换**：当前操作模型与语音转写分开配置；运行中切换或修改当前渠道会自动安全重启监听器。
 - **自动启动**：可在设置里让 Auralis 启动后自动进入监听。
 - **登录自启**：写入当前用户的 Windows 登录项，登录后窗口收进托盘。
 - **关闭到托盘**：默认开启；关闭主窗口不会停止监听。
@@ -69,6 +82,6 @@ pnpm desktop:build
 
 桌面控制台使用 Windows Job Object 启动监听器，`KILL_ON_JOB_CLOSE` 保证 Python 监听器、`auralis.exe` 及其子孙进程在停止或退出时一起结束。每次启动都带会话代次；旧状态或旧 PID 不能把上一轮展示成仍在聆听。
 
-DeepSeek Key 只写入本地 runtime 的 `.env`，不会出现在状态、日志或前端。桌面只展示遮罩尾部；测试连接只把 Key 用在本机到 DeepSeek 的请求中。
+所有 API Key 只写入本地 runtime 的 `.env`，不会出现在状态、日志或前端；内置渠道使用 `DEEPSEEK_API_KEY`、`OPENAI_API_KEY`，自定义渠道使用独立变量，修改或删除一个渠道不会覆盖其他渠道的 Key。桌面只展示遮罩尾部；测试连接只把对应 Key 发往该渠道配置的接口。接口地址会拒绝用户名、密码、查询参数与片段，ChatGPT 订阅被限制在 OpenAI 官方接口。
 
 应用 manifest 保留 `requireAdministrator`，因此安装包启动后仍会请求 UAC。这是为了能操作以管理员身份运行的窗口；拒绝授权时应用不会进入监听。

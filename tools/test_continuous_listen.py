@@ -16,7 +16,11 @@ import wave
 from pathlib import Path
 from unittest import mock
 
-import continuous_listen
+if __package__ and 'continuous_listen' not in sys.modules:
+    from . import continuous_listen
+    sys.modules.setdefault('continuous_listen', continuous_listen)
+else:
+    import continuous_listen
 from continuous_listen import (
     ASR_BOUNDARY,
     ASRClient,
@@ -1083,7 +1087,15 @@ class DesktopEngineConfigTests(unittest.TestCase):
                 command = continuous_listen.engine_command()
             self.assertFalse((runtime / 'settings.toml').exists())
             config = (runtime / 'desktop.engine.toml').read_text(encoding='utf-8')
-            self.assertIn('[provider.deepseek]\nmodel = "deepseek-flash"\nlive = ""\n', config)
+            self.assertIn('[model]\nprovider = "deepseek"\n', config)
+            self.assertIn('[provider.deepseek]\n', config)
+            self.assertIn('api = "deepseek"\n', config)
+            self.assertIn('auth = "api_key"\n', config)
+            self.assertIn('model = "deepseek-flash"\n', config)
+            self.assertIn('url = "https://api.deepseek.com"\n', config)
+            self.assertIn('key_env = "DEEPSEEK_API_KEY"\n', config)
+            self.assertIn('live = ""\n', config)
+            self.assertIn('transcribe = "deepseek"\n', config)
             self.assertIn('deepseek', command)
             self.assertIn('[screen]\njpeg_quality = 85\n', config)
 
@@ -1138,17 +1150,433 @@ class DesktopEngineConfigTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     continuous_listen.engine_command()
             self.assertEqual(config.read_text(encoding='utf-8'), 'keep')
-            with mock.patch.dict(os.environ, {'AURALIS_ENGINE_PROVIDER': 'openai'}, clear=True):
+            with mock.patch.dict(
+                os.environ,
+                {'AURALIS_ENGINE_PROVIDER': '../openai'},
+                clear=True,
+            ):
                 with self.assertRaises(ValueError):
                     continuous_listen.engine_command()
+
+    def test_openai_api_profile_keeps_user_settings_and_uses_api_key_auth(self):
+        source = (
+            '[model]\nprovider = "deepseek"\ninstant = false\n'
+            '[provider.openai]\n'
+            'auth = "chatgpt"\nmodel = "old-model"\nurl = "https://proxy.invalid/v1"\n'
+            'tier = "default"\nsmall_height = 720\n'
+            '[screen]\njpeg_quality = 91\n'
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = Path(folder)
+            original = runtime / 'settings.toml'
+            original.write_text(source, encoding='utf-8')
+            with (
+                mock.patch.object(continuous_listen, 'RUNTIME', runtime),
+                mock.patch.object(continuous_listen, 'ROOT', runtime),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        'AURALIS_ENGINE_PROVIDER': 'openai',
+                        'AURALIS_ENGINE_PROTOCOL': 'openai',
+                        'AURALIS_ENGINE_AUTH': 'api_key',
+                        'AURALIS_ENGINE_MODEL': 'gpt-6.1-terra',
+                        'AURALIS_ENGINE_URL': 'https://api.openai.com/v1',
+                        'AURALIS_ENGINE_KEY_ENV': 'OPENAI_API_KEY',
+                    },
+                    clear=True,
+                ),
+            ):
+                command = continuous_listen.engine_command()
+            configured = (runtime / 'desktop.engine.toml').read_text(encoding='utf-8')
+            self.assertEqual(original.read_text(encoding='utf-8'), source)
+            self.assertEqual(
+                command[-4:],
+                ['--provider', 'openai', '--config', str(runtime / 'desktop.engine.toml')],
+            )
+            self.assertEqual(configured.count('[provider.openai]'), 1)
+            self.assertIn('[model]\nprovider = "openai"\n', configured)
+            self.assertIn('api = "openai"\n', configured)
+            self.assertIn('auth = "api_key"\n', configured)
+            self.assertIn('tier = "default"\n', configured)
+            self.assertIn('small_height = 720\n', configured)
+            self.assertIn('live = ""\n', configured)
+            self.assertIn('transcribe = "deepseek"\n', configured)
+            self.assertIn('[screen]\njpeg_quality = 91\n', configured)
+
+    def test_chatgpt_profile_uses_plan_auth_and_never_url_credentials(self):
+        source = (
+            '[model]\nprovider = "deepseek"\n'
+            '[provider."chatgpt"]\nmodel = "old"\nauth = "api_key"\n'
+            '[screen]\nfps = 20\n'
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = Path(folder)
+            (runtime / 'settings.toml').write_text(source, encoding='utf-8')
+            with (
+                mock.patch.object(continuous_listen, 'RUNTIME', runtime),
+                mock.patch.object(continuous_listen, 'ROOT', runtime),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        'AURALIS_ENGINE_PROVIDER': 'chatgpt',
+                        'AURALIS_ENGINE_PROTOCOL': 'openai',
+                        'AURALIS_ENGINE_AUTH': 'chatgpt',
+                        'AURALIS_ENGINE_MODEL': 'gpt-6.1-terra',
+                        'AURALIS_ENGINE_URL': 'https://api.openai.com/v1',
+                        'AURALIS_ENGINE_KEY_ENV': 'AURALIS_KEY_CHATGPT',
+                    },
+                    clear=True,
+                ),
+            ):
+                continuous_listen.engine_command()
+            configured = (runtime / 'desktop.engine.toml').read_text(encoding='utf-8')
+            self.assertEqual(configured.count('[provider."chatgpt"]'), 1)
+            self.assertIn('auth = "chatgpt"\n', configured)
+            self.assertNotIn('auth = "api_key"\n', configured)
+            self.assertIn('key_env = "AURALIS_KEY_CHATGPT"\n', configured)
+            self.assertIn('model = "gpt-6.1-terra"\n', configured)
+            self.assertIn('[screen]\nfps = 20\n', configured)
+
+    def test_custom_openai_and_deepseek_profiles_remove_incompatible_fields(self):
+        source = (
+            '[model]\nprovider = "deepseek"\n'
+            '[provider."team-gateway"]\n'
+            'api = "deepseek"\ntier = "fast"\nshow_press = true\nhalves = true\n'
+            'model = "old-team"\n[provider."cheap-deepseek"]\n'
+            'api = "openai"\ntier = "fast"\nkeep_tokens = 18_000 # old default\n'
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = Path(folder)
+            (runtime / 'settings.toml').write_text(source, encoding='utf-8')
+            with mock.patch.object(continuous_listen, 'RUNTIME', runtime), mock.patch.object(
+                continuous_listen, 'ROOT', runtime
+            ):
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        'AURALIS_ENGINE_PROVIDER': 'team-gateway',
+                        'AURALIS_ENGINE_PROTOCOL': 'openai',
+                        'AURALIS_ENGINE_AUTH': 'api_key',
+                        'AURALIS_ENGINE_MODEL': 'team-vision',
+                        'AURALIS_ENGINE_URL': 'https://gateway.example/v1',
+                        'AURALIS_ENGINE_KEY_ENV': 'AURALIS_KEY_TEAM_GATEWAY',
+                    },
+                    clear=True,
+                ):
+                    command = continuous_listen.engine_command()
+                configured = (runtime / 'desktop.engine.toml').read_text(encoding='utf-8')
+                self.assertIn('--provider', command)
+                self.assertEqual(command[command.index('--provider') + 1], 'team-gateway')
+                self.assertEqual(configured.count('[provider."team-gateway"]'), 1)
+                self.assertIn('api = "openai"\n', configured)
+                self.assertIn('model = "team-vision"\n', configured)
+                self.assertIn('url = "https://gateway.example/v1"\n', configured)
+                self.assertNotIn('show_press', configured)
+                self.assertNotIn('halves', configured)
+                self.assertNotIn('model = "old-team"', configured)
+
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        'AURALIS_ENGINE_PROVIDER': 'cheap-deepseek',
+                        'AURALIS_ENGINE_PROTOCOL': 'deepseek',
+                        'AURALIS_ENGINE_AUTH': 'api_key',
+                        'AURALIS_ENGINE_MODEL': 'deepseek-fast',
+                        'AURALIS_ENGINE_URL': 'https://api.deepseek.com',
+                        'AURALIS_ENGINE_KEY_ENV': 'AURALIS_KEY_CHEAP_DEEPSEEK',
+                    },
+                    clear=True,
+                ):
+                    continuous_listen.engine_command()
+                configured = (runtime / 'desktop.engine.toml').read_text(encoding='utf-8')
+                self.assertEqual(configured.count('[provider."cheap-deepseek"]'), 1)
+                self.assertIn('api = "deepseek"\n', configured)
+                self.assertIn('keep_tokens = 64000 # old default\n', configured)
+                self.assertEqual(configured.count('tier = "fast"'), 1)
+
+    def test_invalid_provider_profiles_never_replace_the_previous_config(self):
+        valid = {
+            'AURALIS_ENGINE_PROVIDER': 'custom',
+            'AURALIS_ENGINE_PROTOCOL': 'openai',
+            'AURALIS_ENGINE_AUTH': 'api_key',
+            'AURALIS_ENGINE_MODEL': 'vision-model',
+            'AURALIS_ENGINE_URL': 'https://gateway.example/v1',
+            'AURALIS_ENGINE_KEY_ENV': 'AURALIS_KEY_CUSTOM',
+        }
+        invalid_variants = [
+            {'AURALIS_ENGINE_PROVIDER': '../custom'},
+            {'AURALIS_ENGINE_PROVIDER': 'live'},
+            {'AURALIS_ENGINE_PROVIDER': 'custom.profile'},
+            {'AURALIS_ENGINE_PROVIDER': 'custom\n'},
+            {'AURALIS_ENGINE_PROVIDER': 'UpperCase'},
+            {'AURALIS_ENGINE_PROVIDER': 'custom' * 6},
+            {'AURALIS_ENGINE_PROTOCOL': 'anthropic'},
+            {'AURALIS_ENGINE_PROTOCOL': ''},
+            {'AURALIS_ENGINE_PROTOCOL': 'openai\n'},
+            {'AURALIS_ENGINE_AUTH': 'oauth'},
+            {'AURALIS_ENGINE_AUTH': 'apikey'},
+            {'AURALIS_ENGINE_AUTH': ''},
+            {'AURALIS_ENGINE_MODEL': 'bad\nmodel'},
+            {'AURALIS_ENGINE_MODEL': 'model\n'},
+            {'AURALIS_ENGINE_MODEL': ''},
+            {'AURALIS_ENGINE_MODEL': 'model\x7f'},
+            {'AURALIS_ENGINE_MODEL': 'model\u0085'},
+            {'AURALIS_ENGINE_MODEL': 'model\u202e'},
+            {'AURALIS_ENGINE_URL': 'ftp://gateway.example/v1'},
+            {'AURALIS_ENGINE_URL': 'https://user@gateway.example/v1'},
+            {'AURALIS_ENGINE_URL': 'https://user:password@gateway.example/v1'},
+            {'AURALIS_ENGINE_URL': 'https://gateway.example/v1?key=fixture'},
+            {'AURALIS_ENGINE_URL': 'https://gateway.example/v1\n'},
+            {'AURALIS_ENGINE_URL': 'https://gateway.example/\x7f'},
+            {'AURALIS_ENGINE_URL': 'https://gateway.example:invalid/v1'},
+            {'AURALIS_ENGINE_URL': 'https://[invalid/v1'},
+            {'AURALIS_ENGINE_URL': 'https:///v1'},
+            {'AURALIS_ENGINE_URL': 'https://gateway.example\\v1'},
+            {'AURALIS_ENGINE_URL': ''},
+            {'AURALIS_ENGINE_KEY_ENV': 'sk-not-a-name'},
+            {'AURALIS_ENGINE_KEY_ENV': 'sk_fixture'},
+            {'AURALIS_ENGINE_KEY_ENV': '1_KEY'},
+            {'AURALIS_ENGINE_KEY_ENV': 'KEY\n'},
+            {'AURALIS_ENGINE_KEY_ENV': 'KEY"\n[model]'},
+            {'AURALIS_ENGINE_KEY_ENV': ''},
+            {'AURALIS_ENGINE_NAME': 'Name\x1b[31m'},
+            {'AURALIS_ENGINE_NAME': 'Name\x7f'},
+            {'AURALIS_ENGINE_NAME': 'Name\u202e'},
+            {
+                'AURALIS_ENGINE_PROVIDER': 'plan',
+                'AURALIS_ENGINE_AUTH': 'chatgpt',
+                'AURALIS_ENGINE_URL': 'https://proxy.example/v1',
+            },
+            {
+                'AURALIS_ENGINE_AUTH': 'chatgpt',
+                'AURALIS_ENGINE_PROTOCOL': 'deepseek',
+                'AURALIS_ENGINE_URL': 'https://api.openai.com/v1',
+            },
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = Path(folder)
+            (runtime / 'settings.toml').write_text(
+                '[model]\nprovider = "deepseek"\n',
+                encoding='utf-8',
+            )
+            config = runtime / 'desktop.engine.toml'
+            config.write_text('keep', encoding='utf-8')
+            for changes in invalid_variants:
+                environment = {**valid, **changes}
+                with (
+                    self.subTest(changes=changes),
+                    mock.patch.object(continuous_listen, 'RUNTIME', runtime),
+                    mock.patch.object(continuous_listen, 'ROOT', runtime),
+                    mock.patch.dict(os.environ, environment, clear=True),
+                ):
+                    with self.assertRaises(ValueError):
+                        continuous_listen.engine_command()
+                    self.assertEqual(config.read_text(encoding='utf-8'), 'keep')
+
+    def test_generated_session_config_contains_no_secret_value(self):
+        source = '[model]\nprovider = "deepseek"\n'
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = Path(folder)
+            (runtime / 'settings.toml').write_text(source, encoding='utf-8')
+            with (
+                mock.patch.object(continuous_listen, 'RUNTIME', runtime),
+                mock.patch.object(continuous_listen, 'ROOT', runtime),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        'AURALIS_ENGINE_PROVIDER': 'openai',
+                        'AURALIS_ENGINE_PROTOCOL': 'openai',
+                        'AURALIS_ENGINE_AUTH': 'api_key',
+                        'AURALIS_ENGINE_MODEL': 'gpt-6.1-terra',
+                        'AURALIS_ENGINE_URL': 'https://api.openai.com/v1',
+                        'AURALIS_ENGINE_KEY_ENV': 'OPENAI_API_KEY',
+                        'OPENAI_API_KEY': 'fixture-not-a-key',
+                    },
+                    clear=True,
+                ),
+            ):
+                continuous_listen.engine_command()
+            configured = (runtime / 'desktop.engine.toml').read_text(encoding='utf-8')
+            self.assertNotIn('fixture-not-a-key', configured)
+            self.assertIn('key_env = "OPENAI_API_KEY"\n', configured)
+
+    def test_engine_key_environment_does_not_override_the_asr_key(self):
+        with (
+            mock.patch.dict(os.environ, {
+                'AURALIS_ENGINE_KEY_ENV': 'TEAM_API_KEY',
+                'TEAM_API_KEY': 'fixture-engine-key',
+                'DEEPSEEK_API_KEY': 'fixture-asr-key',
+            }, clear=True),
+            mock.patch.object(
+                continuous_listen,
+                'read_env_key',
+                side_effect=AssertionError('No credential file should be read'),
+            ),
+        ):
+            self.assertEqual(continuous_listen.key(), 'fixture-asr-key')
+
+    def generate_config(self, source, environment):
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = Path(folder)
+            original = runtime / 'settings.toml'
+            original.write_text(source, encoding='utf-8')
+            with (
+                mock.patch.object(continuous_listen, 'RUNTIME', runtime),
+                mock.patch.object(continuous_listen, 'ROOT', runtime),
+                mock.patch.dict(os.environ, environment, clear=True),
+            ):
+                continuous_listen.engine_command()
+            self.assertEqual(original.read_text(encoding='utf-8'), source)
+            return (runtime / 'desktop.engine.toml').read_text(encoding='utf-8')
+
+    def test_provider_only_environment_creates_session_copy(self):
+        configured = self.generate_config(
+            '[model]\nprovider = "openai"\n',
+            {'AURALIS_ENGINE_PROVIDER': 'deepseek'},
+        )
+        self.assertIn('[model]\nprovider = "deepseek"\n', configured)
+        self.assertIn('[provider.deepseek]\n', configured)
+
+    def test_final_provider_header_without_a_newline_remains_valid(self):
+        configured = self.generate_config(
+            '[model]\nprovider = "openai"\n[provider.deepseek]',
+            {'AURALIS_ENGINE_PROVIDER': 'deepseek'},
+        )
+        self.assertIn('[provider.deepseek]\napi = "deepseek"\n', configured)
+        self.assertIn('[model]\nprovider = "deepseek"\n', configured)
+
+    def test_numeric_custom_provider_is_a_valid_quoted_key(self):
+        configured = self.generate_config(
+            '[model]\nprovider = "deepseek"\n',
+            {
+                'AURALIS_ENGINE_PROVIDER': '123-gateway',
+                'AURALIS_ENGINE_PROTOCOL': 'openai',
+            },
+        )
+        self.assertIn('[provider."123-gateway"]\n', configured)
+        self.assertIn('[model]\nprovider = "123-gateway"\n', configured)
+
+    def test_chatgpt_official_url_allows_a_trailing_slash(self):
+        configured = self.generate_config(
+            '[model]\nprovider = "deepseek"\n',
+            {
+                'AURALIS_ENGINE_PROVIDER': 'openai',
+                'AURALIS_ENGINE_AUTH': 'chatgpt',
+                'AURALIS_ENGINE_URL': 'https://api.openai.com/v1/',
+            },
+        )
+        self.assertIn('auth = "chatgpt"\n', configured)
+        self.assertIn('url = "https://api.openai.com/v1"\n', configured)
+
+    def test_multiline_values_are_replaced_as_complete_statements(self):
+        configured = self.generate_config(
+            '[model] # [header in comment]\nprovider = """\nopenai"""\n'
+            'instant = false\n'
+            '[provider.deepseek]\nmodel = """\n'
+            '[model]\nprovider = "within a string"\n'
+            '"""\nurl = \'\'\'https://old.example\n/v1\'\'\'\n'
+            'live = """old\nlistener"""\n'
+            '[screen]\nfps = 20\n',
+            {'AURALIS_ENGINE_MODEL': 'desktop-model'},
+        )
+        self.assertIn('instant = false\n', configured)
+        self.assertIn('model = "desktop-model"\n', configured)
+        self.assertNotIn('within a string', configured)
+        self.assertNotIn('/v1\'\'\'', configured)
+        self.assertEqual(configured.count('provider = "deepseek"'), 1)
+        self.assertIn('[screen]\nfps = 20\n', configured)
+
+    def test_escaped_provider_keys_are_updated_without_duplicate_sections(self):
+        configured = self.generate_config(
+            '[model]\n"\\u0070rovider" = "deepseek"\n'
+            '[ provider . "\\u006fpenai" ] # existing\n'
+            '"\\u006dodel" = "old"\nshow_press = true\nhalves = true\n'
+            'small_height = 720\n',
+            {'AURALIS_ENGINE_PROVIDER': 'openai'},
+        )
+        self.assertEqual(configured.count('existing'), 1)
+        self.assertNotIn('[provider.openai]', configured)
+        self.assertNotIn('show_press', configured)
+        self.assertNotIn('halves', configured)
+        self.assertNotIn('"old"', configured)
+        self.assertIn('small_height = 720\n', configured)
+        self.assertIn('provider = "openai"\n', configured)
+
+    def test_ambiguous_provider_sections_do_not_overwrite_previous_config(self):
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = Path(folder)
+            (runtime / 'settings.toml').write_text(
+                '[model]\nprovider = "openai"\n'
+                '[provider.openai]\nmodel = "one"\n'
+                '[provider.OpenAI]\nmodel = "two"\n',
+                encoding='utf-8',
+            )
+            config = runtime / 'desktop.engine.toml'
+            config.write_text('previous', encoding='utf-8')
+            with (
+                mock.patch.object(continuous_listen, 'RUNTIME', runtime),
+                mock.patch.dict(os.environ, {'AURALIS_ENGINE_PROVIDER': 'openai'}, clear=True),
+            ):
+                with self.assertRaises(ValueError):
+                    continuous_listen.engine_command()
+            self.assertEqual(config.read_text(encoding='utf-8'), 'previous')
+
+    def test_model_toml_punctuation_is_encoded_as_a_string_value(self):
+        model = 'vision"\\[model]#'
+        configured = self.generate_config(
+            '[model]\nprovider = "deepseek"\n',
+            {'AURALIS_ENGINE_MODEL': model},
+        )
+        model_line = next(line for line in configured.splitlines() if line.startswith('model = '))
+        self.assertEqual(json.loads(model_line.partition('=')[2]), model)
+        self.assertEqual(configured.count('[model]'), 2)
+
+    def test_repository_defaults_work_when_runtime_does_not_exist(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            defaults = root / 'defaults'
+            defaults.mkdir()
+            (defaults / 'settings.toml').write_text(
+                '[model]\nprovider = "openai"\n[session]\nask_first = false\n',
+                encoding='utf-8',
+            )
+            runtime = root / 'new-runtime'
+            with (
+                mock.patch.object(continuous_listen, 'RUNTIME', runtime),
+                mock.patch.object(continuous_listen, 'ROOT', root),
+                mock.patch.dict(os.environ, {'AURALIS_ENGINE_PROVIDER': 'openai'}, clear=True),
+            ):
+                continuous_listen.engine_command()
+            configured = (runtime / 'desktop.engine.toml').read_text(encoding='utf-8')
+            self.assertIn('[session]\nask_first = false\n', configured)
+            self.assertFalse((runtime / 'settings.toml').exists())
 
 
 class MainFlowTests(unittest.TestCase):
     def test_listener_delivers_once_without_logging_text_or_key(self):
+        self.assert_listener_flow({})
+
+    def test_openai_listener_status_and_asr_credentials_are_independent(self):
+        self.assert_listener_flow({
+            'AURALIS_ENGINE_PROVIDER': 'team-openai',
+            'AURALIS_ENGINE_PROTOCOL': 'openai',
+            'AURALIS_ENGINE_AUTH': 'api_key',
+            'AURALIS_ENGINE_MODEL': 'team-model',
+            'AURALIS_ENGINE_URL': 'https://gateway.example/v1',
+            'AURALIS_ENGINE_KEY_ENV': 'TEAM_API_KEY',
+            'AURALIS_ENGINE_NAME': 'Team Gateway',
+            'TEAM_API_KEY': 'separate-engine-key',
+        })
+
+    def assert_listener_flow(self, environment):
         secret = 'main-flow-secret-never-log-this'
         transcript = '打开浏览器'
         with tempfile.TemporaryDirectory() as folder:
             runtime = Path(folder)
+            (runtime / 'settings.toml').write_text(
+                '[model]\nprovider = "deepseek"\n',
+                encoding='utf-8',
+            )
             stop_path = runtime / 'continuous.stop'
             written = []
             engine_calls = []
@@ -1249,7 +1677,7 @@ class MainFlowTests(unittest.TestCase):
             ), mock.patch(
                 'continuous_listen.time', fake_time
             ), mock.patch.dict(
-                os.environ, {'AURALIS_SESSION_ID': '17'}, clear=True
+                os.environ, {'AURALIS_SESSION_ID': '17', **environment}, clear=True
             ), contextlib.redirect_stdout(output):
                 main([])
 
@@ -1257,15 +1685,22 @@ class MainFlowTests(unittest.TestCase):
             self.assertEqual(fed_blocks, 50)
             self.assertEqual(created_asr[0].calls, 1)
             self.assertEqual(written, [(transcript + '\n').encode('utf-8')])
-            self.assertEqual(engine_calls[0][-2:], ['--provider', 'deepseek'])
+            command = engine_calls[0]
+            provider = environment.get('AURALIS_ENGINE_PROVIDER', 'deepseek')
+            self.assertEqual(command[command.index('--provider') + 1], provider)
             status = json.loads((runtime / 'continuous.status.json').read_text(encoding='utf-8'))
             self.assertEqual(status['session_id'], 17)
+            self.assertEqual(status['provider'], provider)
+            self.assertEqual(status['model'], environment.get('AURALIS_ENGINE_MODEL', 'deepseek-flash'))
+            self.assertEqual(created_asr[0].api_key, secret)
             self.assertIn('Utterance ready', logs)
             self.assertIn('speech_end_to_segment_ms=600', logs)
             self.assertIn('Transcription delivered', logs)
             self.assertIn('STOPPED: microphone closed', logs)
             self.assertNotIn(transcript, logs)
             self.assertNotIn(secret, logs)
+            self.assertNotIn('separate-engine-key', logs)
+            self.assertNotIn('https://gateway.example', logs)
 
 
 if __name__ == '__main__':

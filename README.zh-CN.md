@@ -22,7 +22,7 @@
 - **确定的指令不必等模型。** 常见的标签页、浏览历史、撤销重做、缩放与白名单应用命令，直接经过同一套安全执行器完成。
 - **始终由你掌控。** Auralis 使用自己的指针，只在点击的瞬间借用系统指针；你的点击、滚轮或按键都会让它暂停。
 - **先演练，再行动。** 未加 `--execute` 时只展示将要执行的动作，不触碰桌面。
-- **一个桌面控制台。** 桌面应用统一启动、观察、停止并清理持续语音链路；关闭到托盘时继续监听，显式退出才结束整个进程树。
+- **一个桌面控制台。** 桌面应用统一启动、观察、停止并清理持续语音链路；关闭到托盘时继续监听，显式退出才结束整个进程树。还能集中管理 DeepSeek API、OpenAI API、ChatGPT 订阅与自定义兼容渠道，一键切换当前操作模型。
 
 > [!WARNING]
 > 启用 `--execute` 后，语言模型会实际操作你的电脑，也可能误读屏幕。截图会发送到你选择的服务商；使用 Live 时，会话期间会持续传输声音与屏幕画面。开启实操前请先阅读[安全](#安全)与[隐私](#隐私)。
@@ -59,17 +59,29 @@ Auralis 把品牌标志中的深夜蓝、极光青、冰蓝、紫与香槟金延
 
 ### Windows 一键安装（推荐）
 
-从 [GitHub Releases](https://github.com/DevYangJC/Auralis/releases) 下载 `Auralis-Setup-0.2.1-x64.exe` 和 `SHA256SUMS.txt`。安装包已经包含桌面控制台、Rust 引擎与 Python 监听器，普通用户不需要安装 Python、Rust 或单独启动三个进程。
+从 [GitHub Releases](https://github.com/DevYangJC/Auralis/releases) 下载 `Auralis-Setup-0.2.2-x64.exe` 和 `SHA256SUMS.txt`。安装包已经包含桌面控制台、Rust 引擎与 Python 监听器，普通用户不需要安装 Python、Rust 或单独启动三个进程。
 
 ```powershell
-Get-FileHash .\Auralis-Setup-0.2.1-x64.exe -Algorithm SHA256
+Get-FileHash .\Auralis-Setup-0.2.2-x64.exe -Algorithm SHA256
 ```
 
 核对哈希后双击安装，按提示允许管理员权限并选择安装目录。安装器默认按“所有用户”安装，并创建桌面与开始菜单快捷方式；首次启动 Auralis 时还会请求一次 UAC，以便执行需要管理员身份的操作。若 Windows 因安装包尚未做 Authenticode 签名而显示 SmartScreen，请先核对上面的 SHA-256，再选择“更多信息 → 仍要运行”。
 
 ### 桌面控制台
 
-如果希望用一个 Windows 应用代替手动启动监听器和引擎，请阅读 [桌面控制台指南](desktop/README.zh-CN.md)。它统一管理语音设置、状态、日志、托盘、登录自启和安全清理。
+如果希望用一个 Windows 应用代替手动启动监听器和引擎，请阅读 [桌面控制台指南](desktop/README.zh-CN.md)。它统一管理模型渠道、语音设置、状态、日志、托盘、登录自启和安全清理。
+
+#### 多渠道管理与一键切换
+
+打开桌面控制台的 **渠道** 页面，可以集中管理：
+
+- **DeepSeek API**、**OpenAI API** 与 **ChatGPT 订阅** 三个内置模板；
+- 自定义 OpenAI 兼容或 DeepSeek 兼容渠道，独立填写名称、模型、接口地址与 API Key；
+- 渠道连接测试、掩码凭据状态，以及 **一键切换** 当前操作渠道。
+
+当前渠道用于模型请求。监听器运行期间保存当前渠道或切换渠道时，桌面端会安全停止并重启监听器，自动应用新的会话配置。各渠道的 Key 保存在本机运行目录的 `.env` 中并使用独立环境变量，界面与日志只显示掩码；ChatGPT 凭据保存在引擎加密的本地登录存储中。
+
+持续监听工作流中的语音识别仍固定使用 **DeepSeek ASR**，因此需要 `DEEPSEEK_API_KEY`。ChatGPT 订阅只覆盖操作模型请求，不能替代语音转写 Key。
 
 ### DeepSeek 持续监听实操
 
@@ -108,7 +120,7 @@ DEEPSEEK_API_KEY=your-key-here
 
 ### 运行环境
 
-普通用户请从 [Releases](https://github.com/DevYangJC/Auralis/releases) 下载并运行 `Auralis-Setup-0.2.1-x64.exe`。安装器需要管理员权限，可安装到自定义目录；Microsoft Edge WebView2 Runtime 由 Tauri 安装器按系统缺失情况处理。卸载可使用 Windows“已安装的应用”或安装目录里的 `uninstall.exe`；升级与卸载不会主动删除 `%LOCALAPPDATA%\Auralis` 与 `%APPDATA%\com.auralis.desktop` 中的密钥、设置和日志。
+普通用户请从 [Releases](https://github.com/DevYangJC/Auralis/releases) 下载并运行 `Auralis-Setup-0.2.2-x64.exe`。安装器需要管理员权限，可安装到自定义目录；Microsoft Edge WebView2 Runtime 由 Tauri 安装器按系统缺失情况处理。卸载可使用 Windows“已安装的应用”或安装目录里的 `uninstall.exe`；升级与卸载不会主动删除 `%LOCALAPPDATA%\Auralis` 与 `%APPDATA%\com.auralis.desktop` 中的密钥、设置和日志。
 
 只想使用命令行引擎的高级用户可以克隆仓库，并按下方“编译工具链”自行构建 `auralis.exe`。该可执行文件没有代码签名，首次运行时 Windows 可能弹出提示。
 
@@ -129,6 +141,7 @@ DEEPSEEK_API_KEY=your-key-here
 | OpenAI API key | `OPENAI_API_KEY` | Live 或按住说话 |
 | OpenAI ChatGPT 订阅 | `auralis login` | 仅文字模式；Live 和转写还需要 `OPENAI_API_KEY` |
 | DeepSeek | `DEEPSEEK_API_KEY` | 按住说话，或使用 DeepSeek ASR 持续监听；不需要 OpenAI key |
+| 自定义兼容渠道 | 在桌面控制台添加 | 模型请求使用各自的协议、地址与 Key；桌面端持续语音仍使用 DeepSeek ASR |
 
 ### 编译工具链
 
