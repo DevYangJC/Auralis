@@ -120,12 +120,37 @@ pub fn real_untouched() -> Duration {
     }
 }
 
+// Use the same physical-key sets for auto resume and the executor. The engine
+// can only hold the first three buttons itself; side buttons always belong to
+// the user. Both Windows keys matter independently.
+const PHYSICAL_MODIFIERS: [u16; 5] = [CTRL, ALT, SHIFT, WIN, VK_RWIN.0];
+const PHYSICAL_BUTTONS: [(Option<Button>, u16); 5] = [
+    (Some(Button::Left), VK_LBUTTON.0),
+    (Some(Button::Right), VK_RBUTTON.0),
+    (Some(Button::Middle), VK_MBUTTON.0),
+    (None, VK_XBUTTON1.0),
+    (None, VK_XBUTTON2.0),
+];
+
+fn physical_key_down(vk: u16) -> bool {
+    (unsafe { GetAsyncKeyState(vk as i32) }) < 0
+}
+
+fn modifiers_held_with(ours: &[u16], mut down: impl FnMut(u16) -> bool) -> bool {
+    PHYSICAL_MODIFIERS.iter().any(|vk| !ours.contains(vk) && down(*vk))
+}
+
+fn buttons_held_with(ours: &[Button], mut down: impl FnMut(u16) -> bool) -> bool {
+    PHYSICAL_BUTTONS.iter().any(|(button, vk)| !button.is_some_and(|b| ours.contains(&b)) && down(*vk))
+}
+
+fn hands_held_with(mut down: impl FnMut(u16) -> bool) -> bool {
+    modifiers_held_with(&[], &mut down) || buttons_held_with(&[], &mut down)
+}
+
 /// A user may hold a button without generating another event; that still owns the mouse.
 pub fn real_hands_held() -> bool {
-    [
-        VK_LBUTTON.0, VK_RBUTTON.0, VK_MBUTTON.0,
-        CTRL, ALT, SHIFT, WIN,
-    ].iter().any(|&vk| unsafe { GetAsyncKeyState(vk as i32) } < 0)
+    hands_held_with(physical_key_down)
 }
 
 pub fn real_foreground() -> u64 {
@@ -258,7 +283,7 @@ impl InputSink for RealInput {
     }
 
     fn modifiers_held(&self) -> bool {
-        [CTRL, ALT, SHIFT, WIN].iter().any(|k| !self.held.contains(k) && unsafe { GetAsyncKeyState(*k as i32) } < 0)
+        modifiers_held_with(&self.held, physical_key_down)
     }
 
     fn start_menu_open(&self) -> bool {
@@ -266,8 +291,7 @@ impl InputSink for RealInput {
     }
 
     fn buttons_held(&self) -> bool {
-        let all = [(Button::Left, VK_LBUTTON), (Button::Right, VK_RBUTTON), (Button::Middle, VK_MBUTTON)];
-        all.iter().any(|(b, k)| !self.buttons.contains(b) && unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
+        buttons_held_with(&self.buttons, physical_key_down)
     }
 
     fn release_but(&mut self, keys: &[u16], button: Option<Button>) {
@@ -334,6 +358,40 @@ impl InputSink for DryInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_physical_modifier_blocks_resume_and_executor_text_input() {
+        for vk in [CTRL, ALT, SHIFT, WIN, 0x5C] {
+            assert!(hands_held_with(|queried| queried == vk), "modifier {vk:#x} must block resume");
+            assert!(modifiers_held_with(&[], |queried| queried == vk), "modifier {vk:#x} must block typing");
+        }
+        assert!(!hands_held_with(|_| false));
+        assert!(!modifiers_held_with(&[], |_| false));
+    }
+
+    #[test]
+    fn every_physical_mouse_button_blocks_resume_and_executor_travel() {
+        for vk in [0x01, 0x02, 0x04, 0x05, 0x06] {
+            assert!(hands_held_with(|queried| queried == vk), "button {vk:#x} must block resume");
+            assert!(buttons_held_with(&[], |queried| queried == vk), "button {vk:#x} must block travel");
+        }
+        assert!(!buttons_held_with(&[], |_| false));
+    }
+
+    #[test]
+    fn executor_owned_keys_and_buttons_do_not_mask_other_physical_input() {
+        for vk in [CTRL, ALT, SHIFT, WIN, 0x5C] {
+            assert!(!modifiers_held_with(&[vk], |queried| queried == vk), "our own {vk:#x} does not block");
+        }
+        assert!(modifiers_held_with(&[WIN], |queried| queried == 0x5C), "holding left Win ourselves does not hide the user's right Win");
+        for (button, vk) in [(Button::Left, 0x01), (Button::Right, 0x02), (Button::Middle, 0x04)] {
+            assert!(!buttons_held_with(&[button], |queried| queried == vk), "our own {button:?} does not block");
+        }
+        for vk in [0x05, 0x06] {
+            assert!(buttons_held_with(&[Button::Left, Button::Right, Button::Middle], |queried| queried == vk),
+                "a side button is always the user's, even while we hold other buttons");
+        }
+    }
 
     #[test]
     fn elevation_of_known_processes() {

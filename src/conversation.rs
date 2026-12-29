@@ -9,7 +9,7 @@ use crate::log::Log;
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -38,14 +38,15 @@ pub const ONCE: &str = "once";
 
 /// The message as the service is to get it.
 pub fn as_sent(message: &mut Value) {
-    for part in message["content"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+    // Function results have no content field. Inserting content: null makes a strict service reject them.
+    for part in message.get_mut("content").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
         part.remove(ONCE);
     }
 }
 
 /// The message as it is told again later.
 fn as_kept(message: &mut Value) {
-    if let Some(parts) = message["content"].as_array_mut() {
+    if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) {
         parts.retain(|p| p.get(ONCE).is_none());
     }
 }
@@ -109,6 +110,10 @@ struct State {
     /// What was said up to each of the last answers and with it, where the other side does not remember it: every piece as it is sent.
     /// Conversations that share a beginning share the pieces, for the pictures in them are large.
     told: VecDeque<(String, Vec<Arc<str>>)>,
+    /// A clean local copy of each WebSocket request while its answer is arriving.
+    pending: HashMap<String, (Vec<Arc<str>>, bool)>,
+    /// These server-side response chains contain one-shot pictures and must not be continued.
+    once_answers: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -125,6 +130,16 @@ pub struct Line {
 pub struct Answer {
     pub lane: String,
     pub events: mpsc::UnboundedReceiver<Value>,
+    /// Closes a stateless HTTP request as soon as nobody wants its answer, instead of waiting for the next SSE chunk.
+    cancel: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        if let Some(task) = &self.cancel {
+            task.abort();
+        }
+    }
 }
 
 /// Nothing more comes on this lane after that.
@@ -151,6 +166,8 @@ impl Line {
         }
         if s.lanes.is_empty() && s.born.is_some_and(|b| b.elapsed() > OLD) {
             (s.out, s.born) = (None, None);
+            s.told.clear();
+            s.once_answers.clear();
         }
         s.out.as_ref().map(|_| s.number)
     }
@@ -199,6 +216,9 @@ impl Line {
                 s.number += 1;
                 (s.out, s.born, s.failed) = (Some(out), Some(Instant::now()), None);
                 s.lanes.clear();
+                s.pending.clear();
+                s.told.clear();
+                s.once_answers.clear();
             }
             s.number
         };
@@ -253,9 +273,11 @@ impl Line {
         if s.number == number {
             (s.out, s.born) = (None, None);
             s.lanes.clear();
+            s.pending.clear();
+            s.told.clear();
+            s.once_answers.clear();
             if self.http.is_some() {
                 s.number += 1;
-                s.told.clear();
             }
         }
     }
@@ -268,6 +290,22 @@ impl Line {
             None => s.lanes.keys().cloned().collect(),
         };
         for l in lanes {
+            if last(&kind)
+                && let Some((mut said, once)) = s.pending.remove(&l)
+                && kind == "response.completed"
+                && let Some(id) = v["response"]["id"].as_str()
+            {
+                said.extend(v["response"]["output"].as_array().into_iter().flatten().map(|item| Arc::<str>::from(item.to_string())));
+                s.told.push_back((id.into(), said));
+                if once {
+                    s.once_answers.insert(id.into());
+                }
+                if s.told.len() > KEPT
+                    && let Some((old, _)) = s.told.pop_front()
+                {
+                    s.once_answers.remove(&old);
+                }
+            }
             if let Some(tx) = s.lanes.get(&l) {
                 let _ = tx.send(v.clone());
             }
@@ -320,7 +358,7 @@ impl Line {
         said.extend(kept_new);
         forget_old_screens(&mut said, keep);
         let (http, me) = (http.clone(), self.clone());
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let went = async {
                 let req = http.post(&me.url).header(AUTHORIZATION, me.auth.header().await?).header("Content-Type", "application/json").body(whole);
                 let r = req.send().await?;
@@ -348,7 +386,7 @@ impl Line {
                 let _ = tx.send(json!({"type": "error", "message": me.auth.redact(&format!("{e:#}"))}));
             }
         });
-        Ok(Answer { lane, events })
+        Ok(Answer { lane, events, cancel: Some(task) })
     }
 
     /// This answer can be gone on from. All of it belongs to the conversation: DeepSeek turns down a request without the thoughts that
@@ -370,22 +408,56 @@ impl Line {
         if let Some(http) = &self.http {
             return self.tell_all(http, number, body);
         }
+        let b = body.as_object_mut().context("请求格式错误")?;
         let mut s = self.state.lock().unwrap();
         let out = s.out.clone().filter(|_| s.number == number).context("长连接已断开")?;
         let mut lanes = (s.turn..s.turn + LANES).map(|i| (i, format!("lane-{}", i % LANES)));
         let Some((i, lane)) = lanes.find(|(_, l)| !s.lanes.contains_key(l) && not != Some(l)) else {
             bail!("并发请求过多");
         };
+        let from = b.get("previous_response_id").and_then(Value::as_str);
+        let before = from.and_then(|id| s.told.iter().find(|t| t.0 == id)).map(|t| t.1.clone()).unwrap_or_default();
+        let restart = from.is_some_and(|id| s.once_answers.contains(id));
+        let input = b.get("input").and_then(Value::as_array).cloned().unwrap_or_default();
+        let once = input.iter().any(|item| item["content"].as_array().into_iter().flatten().any(|part| part.get(ONCE).is_some()));
+        let mut said = before.clone();
+        said.extend(input.iter().cloned().map(|mut item| {
+            as_kept(&mut item);
+            Arc::<str>::from(item.to_string())
+        }));
+        forget_old_screens(&mut said, KEPT_SCREENS);
+        if restart {
+            // A previous_response_id would silently keep its replay at the service. Restart from the clean
+            // transcript instead, preserving the task, observations and call/results without that attachment.
+            let mut wire_before = before;
+            let fresh: Vec<Arc<str>> = input.iter().map(|item| Arc::<str>::from(item.to_string())).collect();
+            let fresh_screens = screens_in(&fresh);
+            forget_old_screens(&mut wire_before, KEPT_SCREENS.saturating_sub(fresh_screens));
+            let mut restored = wire_before.iter().map(|item| serde_json::from_str::<Value>(item)).collect::<serde_json::Result<Vec<_>>>()?;
+            restored.extend(input);
+            restored.retain(|item| item["type"] != "configuration_update");
+            b.remove("previous_response_id");
+            b.insert("input".into(), json!(restored));
+            self.log.ev("context_rebased", json!({"reason": "one-shot pictures", "items": said.len()}));
+        }
+        b.get_mut("input").and_then(Value::as_array_mut).into_iter().flatten().for_each(as_sent);
         s.turn = (i + 1) % LANES;
         let (tx, events) = mpsc::unbounded_channel();
         s.lanes.insert(lane.clone(), tx);
+        s.pending.insert(lane.clone(), (said, once));
         drop(s);
-        let b = body.as_object_mut().context("请求格式错误")?;
         b.insert("type".into(), json!("response.create"));
         b.insert("stream_id".into(), json!(lane));
         b.remove("stream");
-        out.send(body.to_string()).ok().context("长连接已断开")?;
-        Ok(Answer { lane, events })
+        if out.send(body.to_string()).is_err() {
+            let mut s = self.state.lock().unwrap();
+            if s.number == number {
+                s.lanes.remove(&lane);
+                s.pending.remove(&lane);
+            }
+            bail!("长连接已断开");
+        }
+        Ok(Answer { lane, events, cancel: None })
     }
 }
 
@@ -476,6 +548,68 @@ pub mod tests {
     }
 
     #[test]
+    fn wire_helpers_do_not_add_content_to_function_outputs() {
+        let original = json!({"type": "function_call_output", "call_id": "c1", "output": "done"});
+        for prepare in [as_sent, as_kept] {
+            let mut message = original.clone();
+            prepare(&mut message);
+            assert_eq!(message, original, "a function result has no content field");
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_watch_is_not_inherited_by_the_next_answer() {
+        let sequence = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (url, mut got) = stand_in(move |_| {
+            let n = sequence.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Some(vec![(0, json!({"type": "response.completed", "response": {
+                "id": format!("r{n}"),
+                "output": [{"type": "function_call", "call_id": format!("c{n}"), "name": "click", "arguments": "{}"}]
+            }}))])
+        }).await;
+        let dir = std::env::temp_dir().join(format!("auralis-once-line-{}", std::process::id()));
+        let line = Line::new(&url, Auth::Key(crate::key::Key::fake("test")), Log::open(&dir, true).unwrap());
+        let number = connected(&line).await;
+        let mut requests = vec![];
+        for n in 1..=4 {
+            let mut body = json!({"stream": true, "input": []});
+            let input = body["input"].as_array_mut().unwrap();
+            if n > 1 {
+                input.push(json!({"type": "function_call_output", "call_id": format!("c{}", n - 1), "output": "done"}));
+            }
+            let mut content = vec![json!({"type": "input_text", "text": format!("task observation {n}")})];
+            if n == 2 {
+                content.push(json!({"type": "input_text", "text": "private replay note", ONCE: true}));
+                content.push(json!({"type": "input_image", "image_url": "data:image/jpeg;base64,replay", ONCE: true}));
+            }
+            content.push(json!({"type": "input_image", "image_url": format!("data:image/jpeg;base64,current-{n}")}));
+            input.push(json!({"role": "user", "content": content}));
+            if n > 1 {
+                body["previous_response_id"] = json!(format!("r{}", n - 1));
+            }
+            let mut answer = line.ask(number, body, None).unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while answer.events.recv().await.is_some() {}
+            }).await.unwrap();
+            requests.push(got.recv().await.unwrap());
+        }
+        assert!(requests.iter().all(|q| !q.to_string().contains("\"once\"")), "internal fields must never go on the wire");
+        assert_eq!(requests[1]["previous_response_id"], "r1", "watch can use the preceding normal context");
+        assert!(requests[1].to_string().contains("private replay note"), "the watch request needs its replay");
+        let next = &requests[2];
+        assert!(next.get("previous_response_id").is_none(), "the next request must not continue the response chain containing replay");
+        let text = next.to_string();
+        assert!(!text.contains("private replay note") && !text.contains("base64,replay"), "{text}");
+        assert!(text.contains("task observation 1") && text.contains("task observation 2") && text.contains("current-2"), "the task and ordinary screenshots must survive");
+        assert!(text.contains("\"call_id\":\"c1\"") && text.contains("\"call_id\":\"c2\""), "call/result context must survive");
+        assert!(next["input"].as_array().unwrap().iter().filter(|item| item["type"] == "function_call_output").all(|item| item.get("content").is_none()));
+        assert_eq!(requests[3]["previous_response_id"], "r3", "ordinary turns can resume using the server chain");
+        line.cut();
+        assert!(line.state.lock().unwrap().told.is_empty(), "disconnect must release retained screenshots");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn old_pictures_are_omitted_without_losing_the_conversation() {
         let user = |text: &str, image: Option<&str>| {
             let mut content = vec![json!({"type": "input_text", "text": text})];
@@ -502,5 +636,65 @@ pub mod tests {
         assert_eq!(joined.matches("\"type\":\"input_image\"").count(), 2, "{joined}");
         assert!(joined.contains("old-2") && joined.contains("new-3") && !joined.contains("old-1"), "{joined}");
         assert!(said.iter().all(|s| serde_json::from_str::<Value>(s).is_ok()), "history must stay valid JSON for the next request");
+    }
+
+    /// Wait until a complete request was received, then stay silent until the client closes its socket.
+    async fn silent_http_line(stream_started: bool) -> (Line, tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Receiver<()>, std::path::PathBuf) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/responses", server.local_addr().unwrap());
+        let (received, ready) = tokio::sync::oneshot::channel();
+        let (closed, gone) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut request = vec![];
+            loop {
+                assert!(socket.read_buf(&mut request).await.unwrap() > 0);
+                let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                let head = String::from_utf8_lossy(&request[..at]).to_ascii_lowercase();
+                let length = head.lines().find_map(|l| l.strip_prefix("content-length:")).unwrap().trim().parse::<usize>().unwrap();
+                if request.len() >= at + 4 + length {
+                    break;
+                }
+            }
+            if stream_started {
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"response.created\"}\n\n").await.unwrap();
+            }
+            let _ = received.send(());
+            let mut byte = [0; 1];
+            let ended = socket.read(&mut byte).await;
+            assert!(matches!(ended, Ok(0) | Err(_)), "the cancelled request must close the underlying connection");
+            let _ = closed.send(());
+        });
+        let dir = std::env::temp_dir().join(format!("auralis-cancel-http-{stream_started}-{}", std::process::id()));
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let line = Line::telling_all(&url, Auth::Key(crate::key::Key::fake("test")), Log::open(&dir, true).unwrap(), http);
+        (line, ready, gone, dir)
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stateless_answer_cancels_while_response_headers_are_pending() {
+        let (line, ready, gone, dir) = silent_http_line(false).await;
+        let answer = line.ask(line.number().unwrap(), json!({"model":"fake", "input":[]}), None).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), ready).await.unwrap().unwrap();
+        drop(answer);
+        tokio::time::timeout(Duration::from_secs(3), gone).await.expect("cancellation must not wait for an HTTP response").unwrap();
+        assert!(line.state.lock().unwrap().told.is_empty());
+        drop(line);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stateless_answer_cancels_while_the_next_stream_chunk_is_pending() {
+        let (line, ready, gone, dir) = silent_http_line(true).await;
+        let mut answer = line.ask(line.number().unwrap(), json!({"model":"fake", "input":[]}), None).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), ready).await.unwrap().unwrap();
+        let created = tokio::time::timeout(Duration::from_secs(3), answer.events.recv()).await.unwrap().unwrap();
+        assert_eq!(created["type"], "response.created");
+        drop(answer);
+        tokio::time::timeout(Duration::from_secs(3), gone).await.expect("cancellation must not wait for another SSE chunk").unwrap();
+        assert!(line.state.lock().unwrap().told.is_empty());
+        drop(line);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

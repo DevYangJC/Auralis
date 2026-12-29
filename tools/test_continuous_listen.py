@@ -1727,6 +1727,160 @@ class DesktopEngineConfigTests(unittest.TestCase):
 
 
 class MainFlowTests(unittest.TestCase):
+    def test_asr_completion_keeps_busy_while_the_next_sentence_is_recording(self):
+        self.assert_voice_interleaving(discard_second=False)
+
+    def test_short_noise_cannot_clear_an_older_pending_asr_request(self):
+        self.assert_voice_interleaving(discard_second=True)
+
+    def assert_voice_interleaving(self, *, discard_second):
+        # Run the real main wiring with synchronous microphone/ASR events.
+        # Sentence A goes to ASR, then B starts before A completes. A false
+        # start for B must not clear A, and A must not clear a real B recording.
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = Path(folder)
+            stop_path = runtime / 'continuous.stop'
+            signals = []
+            captured = {}
+
+            class FakeStdin:
+                def write(self, payload):
+                    prefix = b'AURALIS_VOICE_BUSY '
+                    if payload.startswith(prefix):
+                        signals.append(payload[len(prefix):].strip() == b'1')
+
+                def flush(self):
+                    pass
+
+            class FakeProcess:
+                stdin = FakeStdin()
+                returncode = None
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.returncode = 0
+
+                kill = terminate
+
+                def wait(self, timeout=None):
+                    return self.returncode
+
+            class OrderedASR:
+                def __init__(self, transcribe, deliver, **kwargs):
+                    self.deliver = deliver
+                    self.idle = kwargs.get('on_idle')
+                    self.in_flight = 0
+                    captured['pipeline'] = self
+
+                def start(self):
+                    pass
+
+                def submit(self, utterance):
+                    self.in_flight += 1
+                    return self.in_flight
+
+                def complete(self):
+                    self.deliver(types.SimpleNamespace(
+                        error=None, text='', asr_ms=1, total_ms=1,
+                    ))
+                    self.in_flight -= 1
+                    if self.in_flight == 0 and self.idle is not None:
+                        self.idle()
+
+                def close(self):
+                    pass
+
+            class OrderedMicrophone:
+                threshold = 400
+                noise_floor = 100
+                steady_noise_drops = short_noise_drops = 0
+
+                def __init__(self, **kwargs):
+                    self.start = kwargs['on_speech_start']
+                    self.end = kwargs['on_speech_end']
+                    self.blocks = 0
+
+                def feed(self, block, captured_at=None):
+                    self.blocks += 1
+                    if self.blocks == 1:
+                        self.start()
+                        self.end(True)
+                        return make_utterance(b'A')
+                    if self.blocks == 2:
+                        self.start()
+                        if discard_second:
+                            self.end(False)
+                        captured['while_pending'] = signals[-1]
+                    if self.blocks == 3:
+                        captured['pipeline'].complete()
+                        captured['after_asr'] = signals[-1]
+                        if not discard_second:
+                            self.end(False)
+                        stop_path.write_text('stop', encoding='utf-8')
+                    return None
+
+            class FakeInputStream:
+                def __init__(self, **kwargs):
+                    self.callback = kwargs['callback']
+
+                def __enter__(self):
+                    for _ in range(3):
+                        self.callback(SILENCE, FRAME_SAMPLES, None, None)
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            sounddevice = types.SimpleNamespace(
+                query_devices=lambda **kwargs: {
+                    'name': 'Synthetic microphone', 'default_samplerate': RATE,
+                },
+                check_input_settings=lambda **kwargs: None,
+                RawInputStream=FakeInputStream,
+            )
+            with (
+                mock.patch.object(continuous_listen, 'RUNTIME', runtime),
+                mock.patch.object(continuous_listen, 'STOP', stop_path),
+                mock.patch.object(
+                    continuous_listen, 'STATUS_FILE', runtime / 'status.json',
+                ),
+                mock.patch.object(continuous_listen, 'key', return_value='fixture'),
+                mock.patch.object(continuous_listen, 'ASRClient', mock.Mock()),
+                mock.patch.object(
+                    continuous_listen, '_acquire_instance_lock', return_value=None,
+                ),
+                mock.patch.object(continuous_listen, '_release_instance_lock'),
+                mock.patch.object(
+                    continuous_listen.subprocess, 'Popen',
+                    return_value=FakeProcess(),
+                ),
+                mock.patch.object(
+                    continuous_listen, 'engine_command', return_value=['unused'],
+                ),
+                mock.patch.object(
+                    continuous_listen, 'TranscriptionPipeline', OrderedASR,
+                ),
+                mock.patch.object(
+                    continuous_listen, 'AdaptiveSegmenter', OrderedMicrophone,
+                ),
+                mock.patch.dict(sys.modules, {'sounddevice': sounddevice}),
+                mock.patch.dict(os.environ, {}, clear=True),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                main([])
+
+            self.assertTrue(
+                captured['while_pending'],
+                'a false start must not clear sentence A while ASR is pending',
+            )
+            self.assertEqual(
+                captured['after_asr'], not discard_second,
+                'ASR completion may clear busy only when no sentence is recording',
+            )
+            self.assertFalse(signals[-1], 'all sources are idle at the end')
+
     def test_listener_delivers_once_without_logging_text_or_key(self):
         self.assert_listener_flow({})
 

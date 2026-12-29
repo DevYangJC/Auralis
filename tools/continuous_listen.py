@@ -483,6 +483,44 @@ class TranscriptionResult:
     total_ms: float
 
 
+class VoiceActivity:
+    """Serialize recording, pending ASR and its busy notification together."""
+
+    def __init__(self, notify):
+        self._notify = notify
+        self._lock = threading.Lock()
+        self._recording = False
+        self._pending = 0
+        self._sent = False
+
+    def _publish_locked(self):
+        busy = self._recording or self._pending > 0
+        if busy != self._sent:
+            # Notify under the same lock as the state change. An older idle
+            # notification can never be sent after a newer recording starts.
+            self._notify(busy)
+            self._sent = busy
+
+    def speech_started(self):
+        with self._lock:
+            self._recording = True
+            self._publish_locked()
+
+    def speech_ended(self, accepted):
+        with self._lock:
+            self._recording = False
+            if accepted:
+                # Reserve before pipeline.submit(), including the gap between
+                # the segmenter's callback and handing the utterance to ASR.
+                self._pending += 1
+            self._publish_locked()
+
+    def transcription_finished(self):
+        with self._lock:
+            self._pending = max(0, self._pending - 1)
+            self._publish_locked()
+
+
 class TranscriptionPipeline:
     """Run bounded ASR work concurrently and deliver results in input order."""
 
@@ -1776,21 +1814,20 @@ def main(argv=None):
                     stderr=subprocess.STDOUT,
                 )
 
-                voice_lock = threading.Lock()
-
                 def voice_signal(busy):
                     """Tell Auralis that speech may arrive or that ASR work is over."""
                     if child.stdin is None:
                         return
                     try:
-                        with voice_lock:
-                            child.stdin.write(
-                                f'AURALIS_VOICE_BUSY {1 if busy else 0}\n'
-                                .encode('utf-8')
-                            )
-                            child.stdin.flush()
+                        child.stdin.write(
+                            f'AURALIS_VOICE_BUSY {1 if busy else 0}\n'
+                            .encode('utf-8')
+                        )
+                        child.stdin.flush()
                     except (BrokenPipeError, OSError):
                         pass
+
+                voice_activity = VoiceActivity(voice_signal)
 
                 def deliver(result):
                     if done.is_set() or STOP.exists():
@@ -1878,13 +1915,20 @@ def main(argv=None):
                 def transcribe_audio(pcm):
                     return asr.transcribe(pcm, rate)
 
+                def deliver_and_finish(result):
+                    try:
+                        deliver(result)
+                    finally:
+                        # Complete only this utterance. Another recording or
+                        # pending result still keeps the aggregate state busy.
+                        voice_activity.transcription_finished()
+
                 pipeline = TranscriptionPipeline(
                     transcribe_audio,
-                    deliver,
+                    deliver_and_finish,
                     stop=done,
                     workers=args.workers,
                     capacity=args.queue_size,
-                    on_idle=lambda: voice_signal(False),
                 )
                 pipeline.start()
 
@@ -1901,10 +1945,8 @@ def main(argv=None):
                     pre_roll_ms=args.pre_roll_ms,
                     steady_noise_ms=args.steady_noise_ms,
                     sample_rate=rate,
-                    on_speech_start=lambda: voice_signal(True),
-                    on_speech_end=lambda speech: (
-                        None if speech else voice_signal(False)
-                    ),
+                    on_speech_start=voice_activity.speech_started,
+                    on_speech_end=voice_activity.speech_ended,
                 )
                 with sd.RawInputStream(
                     samplerate=rate,
@@ -1965,8 +2007,7 @@ def main(argv=None):
                         if utterance is not None:
                             depth = pipeline.submit(utterance)
                             if depth is None:
-                                if pipeline.in_flight == 0:
-                                    voice_signal(False)
+                                voice_activity.transcription_finished()
                                 log(
                                     f'Utterance skipped '
                                     f'(reason=queue-full, '
