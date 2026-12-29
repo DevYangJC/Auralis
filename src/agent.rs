@@ -55,6 +55,8 @@ const CLICKED: &str = "user clicked";
 const LOST: &str = "target lost";
 /// Live saw something on the screen while nobody spoke.
 const WATCHED: &str = "watched";
+/// The user had taken over and has let go of mouse and keyboard again.
+const HANDS_OFF: &str = "hands off";
 /// When Live calls this soon after the last word, it is about the words, otherwise about what it sees.
 const ABOUT_WORDS: Duration = Duration::from_millis(2500);
 /// Looks at a screen that is still busy before only Live watches it; and in case it misses something, the next look after this long,
@@ -398,6 +400,8 @@ struct Task {
     trouble: u32,
     /// Nothing more to do until the user speaks again.
     resting: bool,
+    /// So many times has the user taken over since they last spoke to us.
+    taken: u32,
     /// The user does the next step by hand, and is shown the one after it once they have.
     step: bool,
     /// So much of what was heard was meant for us.
@@ -459,6 +463,7 @@ impl Task {
             glanced: false,
             trouble: 0,
             resting: false,
+            taken: 0,
             step: false,
             meant: 0,
             only_looked: 0,
@@ -495,7 +500,7 @@ impl Task {
         self.spoken = (Instant::now(), self.acts());
         self.checked = self.spoken.1;
         // talk in the background does not count, only words for us
-        self.only_looked = 0;
+        (self.only_looked, self.taken) = (0, 0);
         // A question such as "why are you scrolling up and down?" must not erase the loop we just noticed.
     }
 
@@ -969,6 +974,8 @@ pub struct Agent {
     dirty: bool,
     deaf_until: Instant,
     last_voice: Instant,
+    /// When the user last touched the mouse or keyboard.
+    touch: Instant,
     reconnects: u32,
     /// Live is gone: when to connect again.
     reopen: Option<Instant>,
@@ -1086,6 +1093,7 @@ impl Agent {
             dirty: false,
             deaf_until: now,
             last_voice: now,
+            touch: now,
             reconnects: 0,
             reopen: None,
             tidy: (0, now),
@@ -1542,6 +1550,48 @@ impl Agent {
         true
     }
 
+    /// How long the user must keep still before it goes on by itself; None: wait for speech. Repeated takeovers back off exponentially.
+    fn pause(&self) -> Option<Duration> {
+        let s = self.cfg.session.go_on_s;
+        if s.is_finite() && s > 0.0 {
+            Some(Duration::from_secs_f64(s) * (1u32 << self.task.taken.saturating_sub(1).min(3)))
+        } else {
+            None
+        }
+    }
+
+    /// How long neither mouse nor keyboard has been touched.
+    fn untouched(&self) -> Duration {
+        // tests must not depend on what the user is doing meanwhile
+        let hands = if self.opts.sim.is_some() || cfg!(test) { Duration::MAX } else { crate::input::real_untouched() };
+        self.touch.elapsed().min(hands)
+    }
+
+    /// The user has let go of mouse and keyboard without saying that it is over. Look at the result of their work and go on from there.
+    fn hands_off(&mut self, quiet: Duration) {
+        let still = self.paused.is_some() && self.pause().is_some_and(|p| self.untouched() >= p);
+        // whoever is speaking may be saying that it is over
+        let speaks = !self.typing.is_empty() || self.listening() || quiet < Duration::from_millis(self.cfg.live.pause_ms);
+        let blocked = self.acting.is_some()
+            || self.confirm.is_some()
+            || self.task.finished.is_some()
+            || self.teaching()
+            || self.task.step
+            || self.halted
+            || self.stopped
+            || self.session.as_ref().is_none_or(|s| !s.up);
+        if !still || speaks || blocked {
+            return;
+        }
+        self.paused = None;
+        self.log.ev("resume", json!({"by": "itself", "taken": self.task.taken}));
+        say!("▶ 继续");
+        // an answer to a picture from before may do what the user has done by now
+        (self.dirty, self.look, self.held, self.put_off, self.task.again) = (false, None, None, None, None);
+        self.drop_flights(|f| !f.quick);
+        self.ask(HANDS_OFF);
+    }
+
     /// Live wants something done now. The questions about every new piece of speech are often faster, so what was said may have
     /// been dealt with already.
     fn on_delegated(&mut self, think: bool) {
@@ -1817,6 +1867,7 @@ impl Agent {
             CLICKED => note("clicked", &[]),
             LOST => note("lost", &[]),
             TIDY => note("tidy", &[]),
+            HANDS_OFF => note("hands_off", &[("seconds", self.untouched().as_secs())]),
             WATCHED => note("watched", &[]),
             _ => {}
         }
@@ -3437,6 +3488,7 @@ impl Agent {
                 say!("■ 已停止");
             }
             GuardEv::Takeover(touch) => {
+                self.touch = Instant::now();
                 let going = !self.task.steps.is_empty() && self.task.finished.is_none() && !self.task.resting;
                 // before the first step there is nothing to stop: the user may click where the command is meant to go
                 let busy = self.acting.is_some() && self.marking.is_none() || going;
@@ -3447,12 +3499,14 @@ impl Agent {
                     self.drop_flights(|f| f.quick || f.used);
                     self.dirty = false;
                     self.paused = Some((Instant::now(), self.task.heard.len()));
+                    self.task.taken = self.task.taken.saturating_add(1);
                     self.counter += 1;
                     let id = self.counter as usize;
                     self.task.steps.push(Step::plain(id, "the user took over mouse and keyboard", "", "the screen may be different now"));
                     self.log.ev("takeover", json!({"what": format!("{touch:?}")}));
                     let how = if self.whole() { format!("{}继续", self.how_to_talk()) } else { "说话继续".into() };
-                    say!("‖ 已暂停（{touch}），{how}");
+                    let alone = self.pause().map_or(String::new(), |p| format!("停手 {} 秒后自动继续，或", p.as_secs_f64()));
+                    say!("‖ 已暂停（{touch}），{alone}{how}");
                 }
                 self.on_user_touch(touch);
             }
@@ -3601,6 +3655,7 @@ impl Agent {
             self.ask(why);
         }
         self.look_again(now);
+        self.hands_off(quiet);
         if self.acting.as_ref().is_some_and(|a| a.idle.is_some_and(|t| t.elapsed() > ROW_WAIT) && self.flights.get(&a.flight).is_none_or(|f| f.alive.elapsed() > ROW_WAIT)) {
             self.row_over();
         }

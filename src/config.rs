@@ -197,7 +197,7 @@ impl Budget {
     }
 }
 section!(Screen { stop_button: bool = true, fps: u32 = 30, jpeg_quality: u8 = 85, quiet_ms: u64 = 150, first_change_ms: u64 = 350, max_settle_ms: u64 = 1500 });
-section!(Session { ask_first: bool = true, away_s: u64 = 1800, task_clear_s: u64 = 45, wait_screen_s: u64 = 600, check_steps: usize = 40 });
+section!(Session { ask_first: bool = true, away_s: u64 = 1800, task_clear_s: u64 = 45, go_on_s: f64 = 3.0, wait_screen_s: u64 = 600, check_steps: usize = 40 });
 section!(Log { dir: String = "logs".into(), text: bool = false, keep_days: u64 = 14, max_total_mb: u64 = 200 });
 section!(App { proxy: String = String::new() });
 
@@ -390,6 +390,9 @@ impl Config {
         if !(200..=10_000).contains(&self.live.pause_ms) {
             return Err(format!("[live] pause_ms 取值范围为 200–10000，当前为 {}", self.live.pause_ms));
         }
+        if !(0.0..=3600.0).contains(&self.session.go_on_s) {
+            return Err(format!("[session] go_on_s 取值范围为 0–3600，当前为 {}", self.session.go_on_s));
+        }
         if self.model.max_parallel == 0 {
             return Err("[model] max_parallel 至少为 1".into());
         }
@@ -521,6 +524,8 @@ mod tests {
             ("[model]\nprovider = \"deepseek\"\n[provider.deepseek]\ntier = \"fast\"", "tier"),
             ("[transcribe.other]\nmodel = \"a\"", "other"),
             ("[mouse]\nsize = 500", "12–64"),
+            ("[session]\ngo_on_s = -1", "go_on_s"),
+            ("[session]\ngo_on_s = 3601", "go_on_s"),
             ("[hotkeys]\ntoggle = \"ctrl+banana\"", "banana"),
         ] {
             assert!(wrong(text).contains(part), "{text}");

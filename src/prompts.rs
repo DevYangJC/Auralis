@@ -334,6 +334,38 @@ mod tests {
         }
     }
 
+    /// Both providers plan only the next step or two, recover after a takeover from what the user actually did,
+    /// and keep the existing safety instructions when the prompt is shortened into this form.
+    #[test]
+    fn prompts_act_in_short_steps_and_keep_safety_after_takeover() {
+        for api in [Api::OpenAi, Api::DeepSeek] {
+            let p = Prompts::of(api);
+            for whole in [false, true] {
+                let t = p.main(Case { whole, ..ALL });
+                for wanted in [
+                    "接下来一两步就立刻动手",
+                    "可撤回的先试",
+                    "画面变了就重新规划",
+                    "同一个位置连续几次没变化",
+                    "反复滚动",
+                    "第一步就用 task 起个名字，并马上做头几步",
+                    "take_note 只记",
+                    "等待、收尾",
+                    "做完当前再办",
+                    "先办新的",
+                    "用户刚操作过、停手后程序会带新截图回来",
+                    "`click_element`",
+                    "动作执行前会重新检查元素",
+                    "ask_confirm",
+                ] {
+                    assert!(t.contains(wanted), "{api:?} whole={whole}: {wanted}\n{t}");
+                }
+            }
+            let note = p.note("hands_off", &[("seconds", 4)]);
+            assert!(note.contains("停手 4 秒") && note.contains("wait for=user"), "{note}");
+        }
+    }
+
     /// DeepSeek writes names that do not exist now and then, so it gets to see how each step is written. What it copies has to be right.
     #[test]
     fn every_example_can_be_carried_out() {

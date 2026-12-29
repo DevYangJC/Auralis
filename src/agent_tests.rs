@@ -377,6 +377,7 @@ async fn correction_cancels_what_was_decided() {
 #[tokio::test]
 async fn takeover_pauses_until_new_speech() {
     let mut r = rig("takeover");
+    r.a.cfg.session.go_on_s = 0.0;
     r.hear("点一下确定", 0.9, 0.9);
     r.a.on_guard(GuardEv::Takeover(Touch::Button));
     assert!(r.a.paused.is_none(), "nothing was going on yet, so there is nothing to pause");
@@ -386,6 +387,9 @@ async fn takeover_pauses_until_new_speech() {
     assert!(r.a.paused.is_some() && r.a.flights.is_empty());
     let step = r.a.acting.as_ref().unwrap().running.unwrap();
     r.a.on_executed(Outcome { step, kind: Kind::Aborted { typed: 0 }, hurried: false, rested: false, drifted: false, started: None, acted: Instant::now() });
+    r.a.touch -= Duration::from_secs(60);
+    r.a.hands_off(Duration::from_secs(10));
+    assert!(r.a.paused.is_some() && r.a.flights.is_empty(), "go_on_s = 0 waits for the user's words");
     r.hear("按钮", 0.9, 0.9);
     r.a.on_tick();
     assert!(r.a.flights.is_empty(), "the tail of the same sentence does not resume");
@@ -395,6 +399,177 @@ async fn takeover_pauses_until_new_speech() {
     r.silence(800);
     assert!(r.log().contains("the user took over"));
     r.flight();
+}
+
+#[tokio::test]
+async fn auto_resume_waits_for_still_hands_and_replaces_old_picture_requests() {
+    let mut r = rig("auto-resume");
+    r.a.cfg.model.quick = false;
+    r.hear("点完保存再填表", 0.9, 0.9);
+    let id = r.flight();
+    r.reply(id, Action::Click { x: 500, y: 500 });
+    r.done(true);
+    r.a.drop_flights(|_| true);
+    r.a.on_guard(GuardEv::Takeover(Touch::Button));
+    assert!(r.a.paused.is_some() && r.a.task.taken == 1);
+
+    // A quick question remains useful; an answer tied to the old picture must not survive the resume.
+    let paused = r.a.paused.take();
+    r.a.cfg.model.quick = true;
+    r.a.ask_quick();
+    r.a.cfg.model.quick = false;
+    r.a.paused = paused;
+    let quick = *r.a.flights.iter().find(|(_, f)| f.quick).expect("a quick request").0;
+    r.a.ask(CLICKED);
+    let old = r.flight();
+    assert_ne!(old, quick);
+    r.screen(90);
+    r.a.touch = Instant::now() - Duration::from_secs(2);
+    r.a.task.last_heard = Instant::now() - Duration::from_secs(5);
+    (r.a.task.phrase_checked, r.a.task.silence_looks) = (true, SILENCE_LOOKS);
+    r.a.on_tick();
+    assert!(r.a.paused.is_some() && r.a.flights.contains_key(&old), "two seconds is too soon");
+
+    r.a.touch = Instant::now() - Duration::from_secs(4);
+    r.a.on_tick();
+    assert!(r.a.paused.is_none(), "the user has stopped and said nothing");
+    assert!(r.a.flights.contains_key(&quick), "quick requests are kept");
+    assert!(!r.a.flights.contains_key(&old), "the old picture request is discarded");
+    let new = r.flight();
+    assert_eq!(r.a.flights[&new].why, HANDS_OFF);
+    assert!(Arc::ptr_eq(&r.a.flights[&new].basis.frame, &r.a.store.latest().unwrap()), "the new request uses the fresh picture");
+    let events = events_in(&r.written());
+    assert!(events.iter().any(|e| e["ev"] == "resume" && e["by"] == "itself" && e["taken"] == 1), "{events:?}");
+    let note = r.a.notes(HANDS_OFF, None, false);
+    assert!(note.contains("停手") && note.contains("wait for=user"), "{note}");
+}
+
+#[tokio::test]
+async fn repeated_takeovers_back_off_and_a_spoken_continue_resets_them() {
+    let mut r = rig("resume-backoff");
+    r.a.cfg.model.quick = false;
+    r.hear("把这个表格填完", 0.9, 0.9);
+    let id = r.flight();
+    r.reply(id, Action::Click { x: 500, y: 500 });
+    r.done(true);
+    r.a.drop_flights(|_| true);
+
+    for (taken, seconds) in [(1, 3), (2, 6), (3, 12), (4, 24), (5, 24)] {
+        r.a.on_guard(GuardEv::Takeover(Touch::Button));
+        assert_eq!((r.a.task.taken, r.a.pause()), (taken, Some(Duration::from_secs(seconds))));
+        r.a.touch = Instant::now() - Duration::from_secs(seconds);
+        r.a.task.last_heard = Instant::now() - Duration::from_secs(5);
+        (r.a.task.phrase_checked, r.a.task.silence_looks) = (true, SILENCE_LOOKS);
+        r.a.hands_off(Duration::from_secs(5));
+        assert!(r.a.paused.is_none() && r.asked() == Some(HANDS_OFF), "takeover {taken}");
+        r.a.drop_flights(|_| true);
+    }
+
+    // One more takeover is capped at 8x, and words after it keep their old manual-resume path.
+    r.a.on_guard(GuardEv::Takeover(Touch::Key));
+    assert_eq!((r.a.task.taken, r.a.pause()), (6, Some(Duration::from_secs(24))));
+    r.a.paused.as_mut().unwrap().0 -= Duration::from_secs(2);
+    r.hear("继续做吧", 0.9, 0.9);
+    assert!(r.a.paused.is_none() && r.a.task.taken == 0);
+    let resumed: Vec<_> = events_in(&r.written()).into_iter().filter(|e| e["ev"] == "resume" && e["by"] == "itself").collect();
+    assert_eq!(resumed.iter().map(|e| e["taken"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+}
+
+#[tokio::test]
+async fn continuing_to_touch_the_mouse_or_keyboard_delays_auto_resume() {
+    let mut r = rig("resume-touch");
+    r.a.cfg.model.quick = false;
+    r.hear("改完名字再保存", 0.9, 0.9);
+    let id = r.flight();
+    r.reply(id, Action::Click { x: 500, y: 500 });
+    r.done(true);
+    r.a.drop_flights(|_| true);
+    r.a.on_guard(GuardEv::Takeover(Touch::Button));
+    r.a.task.last_heard = Instant::now() - Duration::from_secs(5);
+    (r.a.task.phrase_checked, r.a.task.silence_looks) = (true, SILENCE_LOOKS);
+
+    r.a.touch = Instant::now() - Duration::from_secs(2);
+    r.a.on_guard(GuardEv::Takeover(Touch::Key));
+    assert_eq!(r.a.task.taken, 1, "the same pause is not a new takeover");
+    r.a.on_tick();
+    assert!(r.a.paused.is_some() && r.asked().is_none());
+    r.a.touch -= Duration::from_secs(2);
+    r.a.on_tick();
+    assert!(r.a.paused.is_some() && r.asked().is_none(), "the new input restarted the still-hands timer");
+    r.a.touch -= Duration::from_secs(2);
+    r.a.on_tick();
+    assert!(r.a.paused.is_none() && r.asked() == Some(HANDS_OFF));
+}
+
+#[tokio::test]
+async fn speech_confirmation_finished_work_step_and_disconnection_block_auto_resume() {
+    let mut r = rig("resume-boundaries");
+    r.hear("点下一步并保存", 0.9, 0.9);
+    let id = r.flight();
+    r.reply(id, Action::Click { x: 500, y: 500 });
+    r.done(true);
+    r.a.drop_flights(|_| true);
+    r.a.on_guard(GuardEv::Takeover(Touch::Button));
+    let ready = |r: &mut Rig| {
+        r.a.touch = Instant::now() - Duration::from_secs(10);
+        r.a.task.last_heard = Instant::now() - Duration::from_secs(10);
+        (r.a.task.phrase_checked, r.a.task.silence_looks) = (true, SILENCE_LOOKS);
+    };
+    ready(&mut r);
+    r.a.typing = "还没说完".into();
+    r.a.hands_off(Duration::from_secs(10));
+    assert!(r.a.paused.is_some(), "a draft in the input still belongs to the user");
+    r.a.typing.clear();
+    r.a.task.last_heard = Instant::now() - Duration::from_millis(100);
+    r.a.hands_off(Duration::from_millis(100));
+    assert!(r.a.paused.is_some(), "recent speech blocks resume");
+    r.a.task.last_heard = Instant::now() - Duration::from_secs(10);
+    r.a.confirm = Some(Confirm { step: 0, since: Instant::now(), heard: 0 });
+    r.a.hands_off(Duration::from_secs(10));
+    assert!(r.a.paused.is_some(), "a pending confirmation blocks resume");
+    r.a.confirm = None;
+    r.a.task.finished = Some(Instant::now());
+    r.a.hands_off(Duration::from_secs(10));
+    assert!(r.a.paused.is_some(), "a finished task is not restarted");
+    r.a.task.finished = None;
+    r.a.task.step = true;
+    r.a.hands_off(Duration::from_secs(10));
+    assert!(r.a.paused.is_some(), "a user-guided step blocks resume");
+    r.a.task.step = false;
+    r.a.session.as_mut().unwrap().up = false;
+    r.a.hands_off(Duration::from_secs(10));
+    assert!(r.a.paused.is_some(), "a disconnected session cannot ask the model");
+    r.a.session.as_mut().unwrap().up = true;
+    r.a.hands_off(Duration::from_secs(10));
+    assert!(r.a.paused.is_none() && r.asked() == Some(HANDS_OFF));
+
+    let mut r = teach("resume-teaching");
+    assert!(r.a.teaching());
+    r.a.paused = Some((Instant::now(), r.a.task.heard.len()));
+    r.a.touch = Instant::now() - Duration::from_secs(10);
+    r.a.hands_off(Duration::from_secs(10));
+    assert!(r.a.paused.is_some(), "teaching with marks stays in the user's hands");
+}
+
+#[tokio::test]
+async fn a_running_executor_finishes_aborting_before_auto_resume() {
+    let mut r = rig("resume-acting");
+    r.a.cfg.model.quick = false;
+    r.hear("点一下保存", 0.9, 0.9);
+    let id = r.flight();
+    r.reply(id, Action::Click { x: 500, y: 500 });
+    r.a.on_guard(GuardEv::Takeover(Touch::Button));
+    assert!(r.a.paused.is_some() && r.a.acting.is_some(), "the running step is being aborted");
+    r.a.touch = Instant::now() - Duration::from_secs(10);
+    r.a.task.last_heard = Instant::now() - Duration::from_secs(10);
+    (r.a.task.phrase_checked, r.a.task.silence_looks) = (true, SILENCE_LOOKS);
+    r.a.on_tick();
+    assert!(r.a.paused.is_some() && r.asked().is_none(), "the executor has not reported back yet");
+    r.executor(Kind::Aborted { typed: 0 }, false);
+    assert!(r.a.acting.is_none() && r.a.paused.is_some());
+    r.a.touch = Instant::now() - Duration::from_secs(10);
+    r.a.on_tick();
+    assert!(r.a.paused.is_none() && r.asked() == Some(HANDS_OFF));
 }
 
 #[tokio::test]
