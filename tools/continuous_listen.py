@@ -156,6 +156,8 @@ class AdaptiveSegmenter:
         max_utterance_ms=20000,
         steady_noise_ms=1800,
         sample_rate=24000,
+        on_speech_start=None,
+        on_speech_end=None,
     ):
         if threshold <= 0:
             raise ValueError('threshold must be positive')
@@ -209,6 +211,8 @@ class AdaptiveSegmenter:
         self.steady_noise_drops = 0
         self.short_noise_drops = 0
         self.last_reason = 'silence'
+        self.on_speech_start = on_speech_start
+        self.on_speech_end = on_speech_end
 
     @property
     def threshold(self):
@@ -255,6 +259,8 @@ class AdaptiveSegmenter:
 
     def _start_active_from_pre_roll(self, captured_at):
         items = list(self._pre)
+        if self.on_speech_start is not None:
+            self.on_speech_start()
         self._active = items
         self._active_samples = self._pre_samples
         self._captured_at = items[0][2] if items else captured_at
@@ -298,6 +304,8 @@ class AdaptiveSegmenter:
         )
 
     def _absorb_steady_noise(self):
+        if self.on_speech_end is not None:
+            self.on_speech_end(False)
         mean = sum(self._voiced_rms) / len(self._voiced_rms)
         limit = self.minimum_threshold * self.NOISE_FLOOR_LIMIT
         self._noise_floor = min(max(self._noise_floor, mean), limit)
@@ -324,6 +332,8 @@ class AdaptiveSegmenter:
             sample_rate=self.sample_rate,
         )
         enough_speech = voiced_samples >= self._minimum_speech_samples
+        if self.on_speech_end is not None:
+            self.on_speech_end(bool(enough_speech))
         self._clear_active()
         if enough_speech:
             self.last_reason = reason
@@ -383,6 +393,8 @@ class Segmenter:
         max_utterance_ms=20000,
         steady_noise_ms=1800,
         sample_rate=24000,
+        on_speech_start=None,
+        on_speech_end=None,
     ):
         self.adaptive = AdaptiveSegmenter(
             threshold,
@@ -392,6 +404,8 @@ class Segmenter:
             max_utterance_ms=max_utterance_ms,
             steady_noise_ms=steady_noise_ms,
             sample_rate=sample_rate,
+            on_speech_start=on_speech_start,
+            on_speech_end=on_speech_end,
         )
 
     @property
@@ -480,6 +494,7 @@ class TranscriptionPipeline:
         *,
         workers=2,
         capacity=3,
+        on_idle=None,
     ):
         if workers < 1:
             raise ValueError('workers must be at least 1')
@@ -490,6 +505,7 @@ class TranscriptionPipeline:
 
         self._transcribe = transcribe
         self._on_delivered = on_delivered
+        self._on_idle = on_idle
         self._stop = stop
         self.workers = int(workers)
         self.capacity = int(capacity)
@@ -700,9 +716,12 @@ class TranscriptionPipeline:
 
             with self._condition:
                 self.delivered_count += 1
+                went_idle = self._in_flight == 1
                 self._in_flight = max(0, self._in_flight - 1)
                 self._next_delivery += 1
                 self._condition.notify_all()
+            if went_idle and self._on_idle is not None:
+                self._on_idle()
 
     def close(self, timeout=0.3):
         # A callback must signal stop and let another thread close. Returning
@@ -1539,6 +1558,22 @@ def main(argv=None):
                     stderr=subprocess.STDOUT,
                 )
 
+                voice_lock = threading.Lock()
+
+                def voice_signal(busy):
+                    """Tell Auralis that speech may arrive or that ASR work is over."""
+                    if child.stdin is None:
+                        return
+                    try:
+                        with voice_lock:
+                            child.stdin.write(
+                                f'AURALIS_VOICE_BUSY {1 if busy else 0}\n'
+                                .encode('utf-8')
+                            )
+                            child.stdin.flush()
+                    except (BrokenPipeError, OSError):
+                        pass
+
                 def deliver(result):
                     if done.is_set() or STOP.exists():
                         return
@@ -1631,6 +1666,7 @@ def main(argv=None):
                     stop=done,
                     workers=args.workers,
                     capacity=args.queue_size,
+                    on_idle=lambda: voice_signal(False),
                 )
                 pipeline.start()
 
@@ -1647,6 +1683,10 @@ def main(argv=None):
                     pre_roll_ms=args.pre_roll_ms,
                     steady_noise_ms=args.steady_noise_ms,
                     sample_rate=rate,
+                    on_speech_start=lambda: voice_signal(True),
+                    on_speech_end=lambda speech: (
+                        None if speech else voice_signal(False)
+                    ),
                 )
                 with sd.RawInputStream(
                     samplerate=rate,
@@ -1707,6 +1747,8 @@ def main(argv=None):
                         if utterance is not None:
                             depth = pipeline.submit(utterance)
                             if depth is None:
+                                if pipeline.in_flight == 0:
+                                    voice_signal(False)
                                 log(
                                     f'Utterance skipped '
                                     f'(reason=queue-full, '

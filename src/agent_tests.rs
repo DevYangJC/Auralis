@@ -413,7 +413,7 @@ async fn auto_resume_waits_for_still_hands_and_replaces_old_picture_requests() {
     r.a.on_guard(GuardEv::Takeover(Touch::Button));
     assert!(r.a.paused.is_some() && r.a.task.taken == 1);
 
-    // A quick question remains useful; an answer tied to the old picture must not survive the resume.
+    // No answer, not even a cheap quick one, survives an automatic resume: it has to look at the new screen first.
     let paused = r.a.paused.take();
     r.a.cfg.model.quick = true;
     r.a.ask_quick();
@@ -433,7 +433,7 @@ async fn auto_resume_waits_for_still_hands_and_replaces_old_picture_requests() {
     r.a.touch = Instant::now() - Duration::from_secs(4);
     r.a.on_tick();
     assert!(r.a.paused.is_none(), "the user has stopped and said nothing");
-    assert!(r.a.flights.contains_key(&quick), "quick requests are kept");
+    assert!(!r.a.flights.contains_key(&quick), "a stale quick request cannot act across the resume");
     assert!(!r.a.flights.contains_key(&old), "the old picture request is discarded");
     let new = r.flight();
     assert_eq!(r.a.flights[&new].why, HANDS_OFF);
@@ -528,6 +528,14 @@ async fn speech_confirmation_finished_work_step_and_disconnection_block_auto_res
     r.a.hands_off(Duration::from_secs(10));
     assert!(r.a.paused.is_some(), "a pending confirmation blocks resume");
     r.a.confirm = None;
+    r.a.voice = Some(Instant::now());
+    r.a.hands_off(Duration::from_secs(10));
+    assert!(r.a.paused.is_some(), "external speech is still being transcribed");
+    r.a.voice = None;
+    r.a.forced_hands = Some(true);
+    r.a.hands_off(Duration::from_secs(10));
+    assert!(r.a.paused.is_some(), "a held button or modifier still owns the mouse");
+    r.a.forced_hands = Some(false);
     r.a.task.finished = Some(Instant::now());
     r.a.hands_off(Duration::from_secs(10));
     assert!(r.a.paused.is_some(), "a finished task is not restarted");
@@ -3631,4 +3639,28 @@ async fn a_clarifying_question_or_wait_does_not_silently_reset_the_scroll_guard(
     assert!(r.a.task.scrolls.warned().is_some(), "a clarifying question must not erase the detected loop");
     r.a.stop_task("用户结束");
     assert!(r.a.task.scrolls.warned().is_none(), "a new task starts with a clean guard");
+}
+
+#[tokio::test]
+async fn takeover_and_auto_resume_invalidate_old_screen_waiters() {
+    let mut r = rig("resume-stale-wait");
+    r.a.cfg.live.ask_every_ms = 0;
+    r.a.forced_foreground = Some(10);
+    r.a.front.observe(10, Instant::now());
+    r.hear("鐐瑰畬淇濆瓨鍐嶅～琛?", 0.9, 0.9);
+    let id = r.flight();
+    r.reply(id, click(100, 100));
+    r.done(true);
+    r.a.drop_flights(|_| true);
+    let (task, wait) = (r.a.task.id, r.a.screen_wait_seq);
+    r.a.on_guard(GuardEv::Takeover(Touch::Button));
+    r.a.front.since -= Duration::from_secs(1);
+    r.a.touch = Instant::now() - Duration::from_secs(10);
+    r.a.task.last_heard = Instant::now() - Duration::from_secs(10);
+    (r.a.task.phrase_checked, r.a.task.silence_looks) = (true, SILENCE_LOOKS);
+    r.a.hands_off(Duration::from_secs(10));
+    assert_eq!(r.asked(), Some(HANDS_OFF));
+    r.a.on(Ev::ScreenWaited(task, wait));
+    r.a.on_tick();
+    assert_eq!(r.asked(), Some(HANDS_OFF), "an old waiter cannot revive its request");
 }

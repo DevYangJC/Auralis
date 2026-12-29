@@ -10,6 +10,8 @@ pub enum Typed {
     Sofar(String),
     /// Enter was pressed.
     Line(String),
+    /// A sidecar listener tells us whether its voice pipeline is recording or writing words down.
+    Voice(bool),
 }
 
 /// Puts a line together from what the terminal sends.
@@ -62,13 +64,19 @@ pub fn start(on: impl Fn(Typed) + Send + 'static) -> Option<Terminal> {
     let mut old = CONSOLE_MODE::default();
     let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) }.ok().filter(|h| unsafe { GetConsoleMode(*h, &mut old) }.is_ok());
     let Some(h) = h else {
+        // A sidecar ASR listener has a tiny control line; it must never be mistaken for user speech.
+        let protocol = move |line: String| {
+            if line == "AURALIS_VOICE_BUSY 1" { on(Typed::Voice(true)) }
+            else if line == "AURALIS_VOICE_BUSY 0" { on(Typed::Voice(false)) }
+            else { on(Typed::Line(line)) }
+        };
         std::thread::spawn(move || {
             let mut all = std::io::stdin().lock();
             let mut b = vec![];
             while all.read_until(b'\n', &mut b).is_ok_and(|n| n > 0) {
                 let line = String::from_utf8_lossy(&std::mem::take(&mut b)).trim().trim_start_matches('\u{feff}').to_string();
                 if !line.is_empty() {
-                    on(Typed::Line(line));
+                    protocol(line);
                 }
             }
         });

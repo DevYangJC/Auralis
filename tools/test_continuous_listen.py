@@ -797,6 +797,49 @@ def make_utterance(payload):
 
 
 class TranscriptionPipelineTests(unittest.TestCase):
+    def test_idle_callback_runs_when_the_last_asr_result_is_delivered(self):
+        delivered = []
+        idle = []
+        pipeline = TranscriptionPipeline(
+            lambda pcm: 'ready',
+            delivered.append,
+            threading.Event(),
+            workers=1,
+            capacity=1,
+            on_idle=lambda: idle.append(True),
+        )
+        try:
+            self.assertEqual(pipeline.submit(make_utterance(b'audio')), 1)
+            self.assertTrue(wait_until(lambda: len(delivered) == 1))
+            self.assertTrue(wait_until(lambda: bool(idle)))
+        finally:
+            pipeline.close()
+
+    def test_speech_callbacks_cover_a_really_spoken_segment(self):
+        started = []
+        ended = []
+        segmenter = AdaptiveSegmenter(
+            on_speech_start=lambda: started.append(True),
+            on_speech_end=lambda speech: ended.append(speech),
+        )
+        blocks = [alternating_block(1000)] * 20 + [SILENCE] * 25
+        for index, block in enumerate(blocks):
+            segmenter.feed(block, captured_at=index * FRAME_SECONDS)
+        self.assertEqual(started, [True])
+        self.assertEqual(ended, [True])
+
+    def test_speech_callbacks_clear_a_steady_noise_false_start(self):
+        started = []
+        ended = []
+        segmenter = AdaptiveSegmenter(
+            on_speech_start=lambda: started.append(True),
+            on_speech_end=lambda speech: ended.append(speech),
+        )
+        for _ in range(80):
+            segmenter.feed(alternating_block(500))
+        self.assertEqual(started, [True])
+        self.assertEqual(ended, [False])
+
     def test_two_requests_overlap_but_delivery_stays_in_audio_order(self):
         stop = threading.Event()
         first_started = threading.Event()
@@ -1579,10 +1622,14 @@ class MainFlowTests(unittest.TestCase):
             )
             stop_path = runtime / 'continuous.stop'
             written = []
+            voice_signals = []
             engine_calls = []
 
             class FakeStdin:
                 def write(self, payload):
+                    if payload.startswith(b'AURALIS_VOICE_BUSY '):
+                        voice_signals.append(payload)
+                        return
                     written.append(bytes(payload))
                     stop_path.write_text('stop', encoding='utf-8')
 
@@ -1685,6 +1732,8 @@ class MainFlowTests(unittest.TestCase):
             self.assertEqual(fed_blocks, 50)
             self.assertEqual(created_asr[0].calls, 1)
             self.assertEqual(written, [(transcript + '\n').encode('utf-8')])
+            self.assertIn(b'AURALIS_VOICE_BUSY 1\n', voice_signals)
+            self.assertIn(b'AURALIS_VOICE_BUSY 0\n', voice_signals)
             command = engine_calls[0]
             provider = environment.get('AURALIS_ENGINE_PROVIDER', 'deepseek')
             self.assertEqual(command[command.index('--provider') + 1], provider)
