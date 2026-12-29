@@ -7,7 +7,7 @@
 //! Adapted from SayHand's MIT-licensed `src/replay.rs` (Copyright (c) 2026 Lenfaa);
 //! see LICENSE-SAYHAND.txt.
 use crate::frame::{Frame, TILE, differs};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// How far back it goes, and how much memory it may take.
@@ -23,6 +23,12 @@ const RARELY: Duration = Duration::from_secs(1);
 const MANY: usize = 12;
 /// So many looks of a place are shown at most, side by side.
 const LOOKS: usize = 5;
+/// A query has its own pixel budget, separate from stored history and the caller's current screenshot. It covers five looks, a working
+/// look, their montage, and comparison previews. Limit the sides too, so gaps beside very thin pictures cannot dominate the montage.
+const QUERY_BYTES: usize = 32 << 20;
+const LOOK_PIXELS: usize = QUERY_BYTES / (4 * (2 * LOOKS + 6));
+const PREVIEW_PIXELS: usize = QUERY_BYTES / (4 * 8);
+const QUERY_SIDE: u32 = 2048;
 /// A look has to differ from the others in more pixels than these: a blinking caret does not count, a small icon does.
 const OTHER: usize = 150;
 /// So many pixels are compared at most, spread evenly.
@@ -55,7 +61,34 @@ type Seen = Vec<(Duration, Duration)>;
 #[derive(Debug, PartialEq)]
 pub struct Look {
     pub px: Vec<u8>,
+    /// The bounded pixel size of this look; coordinates in the prompt still refer to the original screen.
+    pub size: (u32, u32),
     pub seen: Seen,
+}
+
+/// Shrink before allocating pixels. Both the area and each side are bounded, including for very thin or very large displays.
+fn bounded_size((w, h): (u32, u32), pixels: usize) -> (u32, u32) {
+    if w == 0 || h == 0 || pixels == 0 {
+        return (0, 0);
+    }
+    let k = (pixels as f64 / (w as f64 * h as f64)).sqrt().min(1.0)
+        .min(QUERY_SIDE as f64 / w as f64).min(QUERY_SIDE as f64 / h as f64);
+    let (mut a, mut b) = (((w as f64 * k).floor() as u32).max(1), ((h as f64 * k).floor() as u32).max(1));
+    // Rounding a very thin side up to one pixel must not push its other side over the area budget.
+    if a as u64 * b as u64 > pixels as u64 {
+        if a >= b { a = (pixels / b as usize).max(1) as u32 } else { b = (pixels / a as usize).max(1) as u32 }
+    }
+    (a, b)
+}
+
+/// The source pixel at the centre of one output pixel.
+fn sample_at(at: usize, from: usize, to: usize) -> usize {
+    ((2 * at as u64 + 1) * from as u64 / (2 * to as u64)) as usize
+}
+
+/// The first output pixel whose source is at or after this boundary.
+fn sample_start(at: usize, from: usize, to: usize) -> usize {
+    ((2 * at as u64 * to as u64).saturating_sub(from as u64).div_ceil(2 * from as u64) as usize).min(to)
 }
 
 /// The pixels of a square: left, top, right, bottom.
@@ -69,30 +102,63 @@ fn square(k: usize, (w, h): (u32, u32)) -> [usize; 4] {
 impl Replay {
     /// `old` has just been replaced by another picture of the same place, taken at `now`, that differs in these squares.
     pub fn note(&mut self, old: &Frame, changed: impl Iterator<Item = usize>, now: Instant) {
-        let joins = self.moments.back().is_some_and(|m| now - m.until < EVERY);
+        while self.moments.front().is_some_and(|m| now.saturating_duration_since(m.until) > MEMORY) {
+            self.forget_first();
+        }
+        if old.w == 0 || old.h == 0 {
+            self.clear(now);
+            return;
+        }
+        let joins = self.moments.back().is_some_and(|m| now.saturating_duration_since(m.until) < EVERY);
         let mut m = if joins { self.moments.pop_back().expect("there is one") } else { Moment { until: now, squares: vec![] } };
-        let had: Vec<usize> = m.squares.iter().map(|s| s.0).collect();
+        let mut had: HashSet<usize> = m.squares.iter().map(|s| s.0).collect();
+        let (mut planned, mut extra) = (vec![], 0usize);
+        let held = m.squares.iter().map(|s| s.1.len()).sum::<usize>();
+        let tiles = (old.w as usize).div_ceil(TILE) * (old.h as usize).div_ceil(TILE);
+        // Plan the entire moment before reading even its first tile. A single oversized change cannot be reconstructed partially: forget
+        // everything up to it instead of allocating it and keeping an over-budget final moment forever.
         for k in changed {
+            if k >= tiles || !had.insert(k) {
+                continue;
+            }
             let (came, kept) = self.last.get(&k).map_or((None, None), |l| (Some(l.0), Some(l.1)));
-            let within = |t: Option<Instant>, d| t.is_some_and(|t| now - t < d);
-            if had.contains(&k) || within(came, FLEETING) && within(kept, RARELY) {
+            let within = |t: Option<Instant>, d| t.is_some_and(|t| now.saturating_duration_since(t) < d);
+            if within(came, FLEETING) && within(kept, RARELY) {
                 self.last.entry(k).and_modify(|l| l.0 = now);
                 continue;
             }
+            let [x0, y0, x1, y1] = square(k, (old.w, old.h));
+            let len = (x1 - x0) * (y1 - y0) * 4;
+            if len > BYTES.saturating_sub(held + extra) {
+                self.clear(now);
+                return;
+            }
+            extra += len;
+            planned.push(k);
+        }
+        // Drop older payloads before allocating the new ones, keeping the stored-pixel cap true even during a write.
+        while self.bytes > BYTES - extra {
+            self.forget_first();
+        }
+        for k in planned {
             self.last.insert(k, (now, now));
             let [x0, y0, x1, y1] = square(k, (old.w, old.h));
-            let px: Vec<u8> = (y0..y1).flat_map(|y| &old.bgra[(y * old.w as usize + x0) * 4..(y * old.w as usize + x1) * 4]).copied().collect();
+            let mut px = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+            for y in y0..y1 {
+                px.extend_from_slice(&old.bgra[(y * old.w as usize + x0) * 4..(y * old.w as usize + x1) * 4]);
+            }
             self.bytes += px.len();
             m.squares.push((k, px.into()));
         }
         if !m.squares.is_empty() {
             self.moments.push_back(m);
         }
-        while self.moments.len() > 1 && (self.bytes > BYTES || self.moments.front().is_some_and(|m| now - m.until > MEMORY)) {
-            let old = self.moments.pop_front().expect("there are several");
-            self.bytes -= old.squares.iter().map(|s| s.1.len()).sum::<usize>();
-            self.cut = Some(old.until);
-        }
+    }
+
+    fn forget_first(&mut self) {
+        let old = self.moments.pop_front().expect("an older moment can be forgotten");
+        self.bytes -= old.squares.iter().map(|s| s.1.len()).sum::<usize>();
+        self.cut = Some(self.cut.map_or(old.until, |cut| cut.max(old.until)));
     }
 
     /// Another place is on the screen now; nothing from before can be compared with it.
@@ -140,20 +206,26 @@ impl Replay {
     /// How this part of the screen (left, top, right, bottom in pixels of `frame`, the newest picture) has looked since then, oldest first.
     /// Each look comes once, however often it was there.
     pub fn looks(&self, frame: &Frame, area: [u32; 4], since: Instant, now: Instant) -> Vec<Look> {
-        let (w, h) = ((area[2] - area[0]) as usize, (area[3] - area[1]) as usize);
-        let step = ((w * h) as f64 / SAMPLES as f64).sqrt().ceil().max(1.0) as usize;
+        let area = [area[0].min(frame.w), area[1].min(frame.h), area[2].min(frame.w), area[3].min(frame.h)];
+        if area[0] >= area[2] || area[1] >= area[3] {
+            return vec![];
+        }
+        let source = (area[2] - area[0], area[3] - area[1]);
+        let size = bounded_size(source, LOOK_PIXELS);
+        let preview = bounded_size(source, (PREVIEW_PIXELS / (self.moments.len() + 1)).min(SAMPLES));
+        let source_pixels = source.0 as u128 * source.1 as u128;
+        let preview_pixels = preview.0 as u128 * preview.1 as u128;
         // which looks there are is found out with a few pixels; only those that are shown are put together
         let mut found: Vec<(usize, Vec<[u8; 4]>, Seen)> = vec![];
-        self.walk(frame, area, since, now, |n, px, came, went| {
-            let px = px.as_chunks::<4>().0;
-            let few: Vec<[u8; 4]> = (0..h).step_by(step).flat_map(|y| (0..w).step_by(step).map(move |x| px[y * w + x])).collect();
-            match found.iter_mut().find(|f| f.1.iter().zip(&few).filter(|(p, q)| differs(p, q)).count() * step * step <= OTHER) {
+        self.walk(frame, area, preview, since, now, |n, px, came, went| {
+            let few = px.as_chunks::<4>().0;
+            match found.iter_mut().find(|f| f.1.iter().zip(few).filter(|(p, q)| differs(p, q)).count() as u128 * source_pixels <= OTHER as u128 * preview_pixels) {
                 Some((_, _, seen)) => match seen.last_mut() {
                     // nothing else was to be seen in between
                     Some(s) if s.0 == went => s.0 = came,
                     _ => seen.push((came, went)),
                 },
-                None => found.push((n, few, vec![(came, went)])),
+                None => found.push((n, few.to_vec(), vec![(came, went)])),
             }
         });
         // oldest first, by when each was there first
@@ -162,8 +234,8 @@ impl Replay {
             (n, seen)
         }).collect();
         all.sort_by_key(|l| std::cmp::Reverse(l.1[0].0));
-        let mut out: Vec<(usize, Look)> = thin(all).into_iter().map(|(n, seen)| (n, Look { px: vec![], seen })).collect();
-        self.walk(frame, area, since, now, |n, px, _, _| {
+        let mut out: Vec<(usize, Look)> = thin(all).into_iter().map(|(n, seen)| (n, Look { px: vec![], size, seen })).collect();
+        self.walk(frame, area, size, since, now, |n, px, _, _| {
             if let Some(l) = out.iter_mut().find(|l| l.0 == n) {
                 l.1.px = px.to_vec();
             }
@@ -172,10 +244,19 @@ impl Replay {
     }
 
     /// Goes back in time. `at(number, pixels, came, went)` is told of everything that was to be seen, the newest first.
-    fn walk(&self, frame: &Frame, area: [u32; 4], since: Instant, now: Instant, mut at: impl FnMut(usize, &[u8], Duration, Duration)) {
+    fn walk(&self, frame: &Frame, area: [u32; 4], size: (u32, u32), since: Instant, now: Instant, mut at: impl FnMut(usize, &[u8], Duration, Duration)) {
         let [ax0, ay0, ax1, ay1] = area.map(|v| v as usize);
-        let (w, row) = (frame.w as usize, (ax1 - ax0) * 4);
-        let mut px: Vec<u8> = (ay0..ay1).flat_map(|y| &frame.bgra[(y * w + ax0) * 4..(y * w + ax1) * 4]).copied().collect();
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        let (sw, sh) = (ax1 - ax0, ay1 - ay0);
+        let mut px = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            let sy = ay0 + sample_at(y, sh, h);
+            for x in 0..w {
+                let sx = ax0 + sample_at(x, sw, w);
+                let from = (sy * frame.w as usize + sx) * 4;
+                px.extend_from_slice(&frame.bgra[from..from + 4]);
+            }
+        }
         let ago = |t: Instant| now.saturating_duration_since(t);
         let (mut n, mut end) = (0, Duration::ZERO);
         for m in self.moments.iter().rev().take_while(|m| m.until > since) {
@@ -190,9 +271,15 @@ impl Replay {
             at(n, &px, ago(m.until), end);
             (n, end) = (n + 1, ago(m.until));
             for (old, [x0, y0, x1], [l, t, r, b]) in touches {
+                let (l, r) = (sample_start(l - ax0, sw, w), sample_start(r - ax0, sw, w));
+                let (t, b) = (sample_start(t - ay0, sh, h), sample_start(b - ay0, sh, h));
                 for y in t..b {
-                    let (from, to) = (((y - y0) * (x1 - x0) + l - x0) * 4, (y - ay0) * row + (l - ax0) * 4);
-                    px[to..to + (r - l) * 4].copy_from_slice(&old[from..from + (r - l) * 4]);
+                    let sy = ay0 + sample_at(y, sh, h);
+                    for x in l..r {
+                        let sx = ax0 + sample_at(x, sw, w);
+                        let (from, to) = (((sy - y0) * (x1 - x0) + sx - x0) * 4, (y * w + x) * 4);
+                        px[to..to + 4].copy_from_slice(&old[from..from + 4]);
+                    }
                 }
             }
         }
@@ -255,6 +342,11 @@ fn thin(mut all: Vec<(usize, Seen)>) -> Vec<(usize, Seen)> {
 /// `fits`: the largest size in which a picture of these proportions reaches the model as it was sent. Returns the pixels, their size, the
 /// size to send, and whether they are side by side.
 pub fn strip(looks: &[Look], (w, h): (u32, u32), fits: impl Fn(u32, u32) -> (u32, u32)) -> (Vec<u8>, (u32, u32), (u32, u32), bool) {
+    let looks = &looks[..looks.len().min(LOOKS)];
+    let (w, h) = bounded_size((w, h), LOOK_PIXELS);
+    if looks.is_empty() || w == 0 || h == 0 {
+        return (vec![], (0, 0), (0, 0), false);
+    }
     let n = looks.len() as u32;
     let whole = |across: bool| if across { (n * w + (n - 1) * GAP, h) } else { (w, n * h + (n - 1) * GAP) };
     let scale = |(a, b): (u32, u32)| fits(a, b).0 as f64 / a as f64;
@@ -264,10 +356,24 @@ pub fn strip(looks: &[Look], (w, h): (u32, u32), fits: impl Fn(u32, u32) -> (u32
     let (tw, th) = whole(across);
     let mut px = [40, 40, 40, 255].repeat((tw * th) as usize);
     for (i, l) in looks.iter().enumerate() {
+        let (sw, sh) = (l.size.0 as usize, l.size.1 as usize);
+        let Some(len) = sw.checked_mul(sh).and_then(|n| n.checked_mul(4)) else { continue };
+        if sw == 0 || sh == 0 || l.px.len() < len {
+            continue;
+        }
         let (x, y) = if across { (i * (w + GAP) as usize, 0) } else { (0, i * (h + GAP) as usize) };
-        for (r, line) in l.px.chunks_exact(w as usize * 4).enumerate() {
+        for r in 0..h as usize {
+            let sy = sample_at(r, sh, h as usize);
             let to = ((y + r) * tw as usize + x) * 4;
-            px[to..to + line.len()].copy_from_slice(line);
+            if sw == w as usize {
+                let from = sy * sw * 4;
+                px[to..to + sw * 4].copy_from_slice(&l.px[from..from + sw * 4]);
+            } else {
+                for c in 0..w as usize {
+                    let from = (sy * sw + sample_at(c, sw, w as usize)) * 4;
+                    px[to + c * 4..to + (c + 1) * 4].copy_from_slice(&l.px[from..from + 4]);
+                }
+            }
         }
     }
     (px, (tw, th), fits(tw, th), across)
@@ -448,7 +554,7 @@ mod tests {
         let at = |x: usize| px[(30 * 316 + x) * 4];
         assert_eq!([at(50), at(104), at(158), at(266)], [200, 40, 30, 90]);
         // a long line of text goes one above the other
-        let wide = |v: u8| Look { px: vec![v; 900 * 40 * 4], seen: vec![(ms(1), ms(0))] };
+        let wide = |v: u8| Look { px: vec![v; 900 * 40 * 4], size: (900, 40), seen: vec![(ms(1), ms(0))] };
         let (_, size, _, across) = strip(&[wide(1), wide(2)], (900, 40), |w, h| if w > 1000 { (1000, h) } else { (w, h) });
         assert_eq!((size, across), ((900, 88), false));
     }
@@ -478,6 +584,33 @@ mod tests {
         assert!(r.moments.len() < 24, "old moments were dropped");
         assert!(r.reaches(t0) > t0);
         assert!(r.moments.iter().all(|m| m.squares.len() <= 300));
+    }
+
+    #[test]
+    fn an_oversized_moment_is_rejected_before_any_pixels_are_read() {
+        let t0 = Instant::now();
+        // Deliberately no pixel buffer: an 8K full-screen change must be rejected during budget planning, before reading or allocating it.
+        let f = Frame::new(7680, 4320, vec![]);
+        let mut r = Replay::default();
+        r.note(&f, 0..7680usize.div_ceil(TILE) * 4320usize.div_ceil(TILE), t0);
+        assert_eq!(r.bytes, 0);
+        assert!(r.moments.is_empty());
+        assert_eq!(r.reaches(t0 - ms(1)), t0, "history before the oversized change is unknown");
+    }
+
+    #[test]
+    fn large_queries_shrink_before_reconstructing_each_look() {
+        let t0 = Instant::now();
+        let (mut r, mut f) = (Replay::default(), flat(2048, 1024, 10));
+        for i in 1..4u8 {
+            r.note(&f, 0..32 * 16, t0 + ms(i as u64 * 1000));
+            f.bgra.fill(i * 60);
+        }
+        let looks = r.looks(&f, [0, 0, 2048, 1024], t0, t0 + ms(4000));
+        assert_eq!(looks.len(), 4);
+        assert!(looks.iter().all(|l| l.px.len() <= 2 << 20), "each look is bounded before it is copied");
+        let (px, _, _, _) = strip(&looks, (2048, 1024), |w, h| (w, h));
+        assert!(px.len() <= 12 << 20, "the montage has a separate finite pixel budget");
     }
 
     #[test]
