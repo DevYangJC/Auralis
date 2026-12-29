@@ -1,4 +1,4 @@
-//! The safety rules of the loop, driven by synthetic events. Requests go to a dead local address, so nothing leaves the machine.
+﻿//! The safety rules of the loop, driven by synthetic events. Requests go to a dead local address, so nothing leaves the machine.
 use super::*;
 use crate::config::Budget;
 use crate::frame::tests::flat;
@@ -3765,4 +3765,108 @@ async fn takeover_and_auto_resume_invalidate_old_screen_waiters() {
     r.a.on(Ev::ScreenWaited(task, wait));
     r.a.on_tick();
     assert_eq!(r.asked(), Some(HANDS_OFF), "an old waiter cannot revive its request");
+}
+
+/// Synthetic requests never leave the dead local address. Aging their clocks makes fallback tests independent of wall-clock load.
+fn racing_rig(name: &str, twice: bool, max_parallel: usize) -> Rig {
+    let mut r = whole_rig(name, true);
+    r.a.cfg.model.instant = false;
+    r.a.cfg.model.quick = false;
+    r.a.cfg.model.max_parallel = max_parallel;
+    r.a.cfg.provider.api = crate::config::Api::DeepSeek;
+    r.a.cfg.provider.twice = twice;
+    r.a.cfg.provider.plain_after_ms = 500;
+    r.enter("点击页面上的下一项");
+    r
+}
+
+fn age_racing_requests(r: &mut Rig) {
+    for f in r.a.flights.values_mut() {
+        f.t0 -= Duration::from_secs(1);
+    }
+}
+
+fn plain_request(r: &mut Rig) -> u64 {
+    age_racing_requests(r);
+    r.a.ask_plainly();
+    *r.a.flights.iter().find(|(_, f)| f.plain).expect("one fallback").0
+}
+
+#[tokio::test]
+async fn an_incomplete_racing_aim_cannot_cancel_a_valid_twin() {
+    let mut r = racing_rig("race-aim-before-valid", true, 3);
+    let ids: Vec<_> = r.a.flights.keys().copied().collect();
+    assert_eq!(ids.len(), 2);
+    r.a.on_model(ids[0], (1920, 1080), ModelEv::Aim { x: 100, y: 100 });
+    assert_eq!(r.a.flights.len(), 2, "coordinates alone do not make a complete drag");
+    assert!(r.a.acting.is_none() && r.jobs.try_recv().is_err());
+    assert!(!r.a.flights[&ids[0]].got && r.a.flights[&ids[0]].first.is_none());
+    r.a.on_model(ids[0], (1920, 1080), ModelEv::Misread {
+        name: "drag".into(),
+        written: r#"{"do":"drag","x":100,"y":100}"#.into(),
+        call: "incomplete".into(),
+    });
+    r.reply(ids[1], click(500, 500));
+    assert_eq!(r.presses(), ["click(500, 500)"]);
+    assert_eq!(r.a.acting.as_ref().map(|a| a.flight), Some(ids[1]));
+    assert!(!r.a.flights.contains_key(&ids[0]));
+}
+
+#[tokio::test]
+async fn an_incomplete_plain_aim_cannot_cancel_the_full_request() {
+    let mut r = racing_rig("plain-aim-before-valid", false, 3);
+    let full = r.flight();
+    let plain = plain_request(&mut r);
+    r.a.on_model(plain, (1920, 1080), ModelEv::Aim { x: 100, y: 100 });
+    r.a.on_model(plain, (1920, 1080), ModelEv::Misread {
+        name: "drag".into(),
+        written: r#"{"do":"drag","x":100,"y":100}"#.into(),
+        call: "incomplete".into(),
+    });
+    r.reply(plain, click(100, 100));
+    assert!(r.a.flights.contains_key(&full), "an unreadable precondition disqualifies the whole fallback");
+    assert!(r.a.acting.is_none() && r.jobs.try_recv().is_err());
+    r.reply(full, click(500, 500));
+    assert_eq!(r.presses(), ["click(500, 500)"]);
+}
+
+#[tokio::test]
+async fn a_plain_forbidden_precondition_blocks_every_later_dependent_action() {
+    for (n, forbidden) in [
+        Action::Pause { ms: 3000 },
+        Action::Wait { on: WaitFor::Screen },
+        Action::AskConfirm { what: "send?".into() },
+        Action::Watch { part: [0, 0, 100, 100] },
+        Action::Task { name: Some("another task".into()) },
+    ].into_iter().enumerate() {
+        let mut r = racing_rig(&format!("plain-precondition-{n}"), false, 3);
+        let full = r.flight();
+        let plain = plain_request(&mut r);
+        r.reply(plain, forbidden);
+        r.a.on_model(plain, (1920, 1080), ModelEv::Aim { x: 100, y: 100 });
+        r.reply(plain, click(100, 100));
+        r.a.on_model(plain, (1920, 1080), ModelEv::Growing { action: label("dependent", 20, 20, "after the wait") });
+        assert!(r.a.acting.is_none() && r.jobs.try_recv().is_err(), "a forbidden precondition must not simply disappear");
+        assert!(r.a.task.steps.is_empty() && r.marks().is_empty());
+        assert!(r.a.flights.contains_key(&full), "the full request remains in charge");
+        r.end(plain);
+        assert!(!r.a.flights.contains_key(&plain));
+        r.reply(full, click(500, 500));
+        assert_eq!(r.presses(), ["click(500, 500)"]);
+    }
+}
+
+#[tokio::test]
+async fn a_plain_forbidden_step_after_a_hold_stops_the_row_and_releases_input() {
+    let mut r = racing_rig("plain-precondition-after-hold", false, 3);
+    let plain = plain_request(&mut r);
+    r.reply(plain, Action::Hold { keys: "ctrl".into() });
+    assert_eq!(r.presses(), ["hold(ctrl)"]);
+    r.reply(plain, Action::Pause { ms: 3000 });
+    r.reply(plain, click(100, 100));
+    r.reply(plain, Action::Hold { keys: "shift".into() });
+    assert!(r.jobs.try_recv().is_err(), "nothing after the forbidden wait is dispatched");
+    r.hands_done(false);
+    assert_eq!(r.presses(), ["release"], "cleanup does not strand the already-started hold");
+    assert!(!r.a.task.steps.iter().any(|s| s.text.starts_with("click(") || s.text == "hold(shift)"));
 }
