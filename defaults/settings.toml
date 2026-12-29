@@ -6,6 +6,7 @@ provider = "openai"                # openai | deepseek | the name of a custom [p
 session = true                     # keep one conversation going; false: every request is self-contained
 quick = true                       # open apps through a text-only request, about 0.5 s faster
 instant = true                     # run exact, low-risk whole-sentence commands locally without a model request
+film = true                        # keep about 20 s of recent screen changes in memory for watch
 max_parallel = 3                   # concurrent requests while the user is speaking
 hedge_ms = 2500                    # send a second request when one shows no activity for this long
 

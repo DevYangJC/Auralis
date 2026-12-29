@@ -1,4 +1,6 @@
 //! What the model may ask for, and how to read it while its arguments are still streaming in.
+// The `watch` action definition and schema are adapted from SayHand's MIT-licensed `src/action.rs`
+// (Copyright (c) 2026 Lenfaa); see LICENSE-SAYHAND.txt.
 use crate::annotate::{self, Look, Stay};
 use crate::prompts::{Case, Prompts};
 use serde_json::{Map, Value, json};
@@ -67,6 +69,8 @@ pub enum Action {
     LookBack { pages: Vec<i32> },
     /// See the screen sharply once; or only the part between two corners, as large as it can be shown.
     LookCloser { part: Option<[i32; 4]> },
+    /// With the next screenshot, see how the part between two corners has looked meanwhile.
+    Watch { part: [i32; 4] },
     /// What the user reads at the top of the screen while this task goes on; None: nothing in particular.
     Task { name: Option<String> },
     /// Written down for later, when old screenshots are gone.
@@ -104,16 +108,18 @@ pub fn ends_the_answer(name: &str) -> bool {
 
 /// Neither done to the computer nor drawn on the screen: they may stand anywhere in an answer.
 pub fn aside(name: &str) -> bool {
-    ["task", "take_note"].contains(&name)
+    ["task", "take_note", WATCH].contains(&name)
 }
 
 /// The function that takes a list of steps. Asked for one function call for each step, the model gives one step an answer, however much it is told
 /// that it could give more; asked for a list, it writes them all down.
 pub const ACT: &str = "act";
-const STEPS: [&str; 18] = [
+const STEPS: [&str; 19] = [
     "click", "click_element", "focus_element", "double_click", "right_click", "move", "drag", "hold", "release", "scroll",
-    "type_text", "type_element", "hotkey", "open_app", "pause", "wait", "task", "take_note",
+    "type_text", "type_element", "hotkey", "open_app", "pause", "wait", "task", "take_note", WATCH,
 ];
+/// Only offered if the settings say so.
+pub const WATCH: &str = "watch";
 
 /// One of the steps `act` takes.
 pub fn is_step(name: &str) -> bool {
@@ -121,7 +127,7 @@ pub fn is_step(name: &str) -> bool {
 }
 
 /// How each step is written, for a model that has written one that cannot be read.
-const WRITTEN: [&str; 18] = [
+const WRITTEN: [&str; 19] = [
     r#"{"do":"click","x":700,"y":80}"#,
     r#"{"do":"click_element","id":3}"#,
     r#"{"do":"focus_element","id":4}"#,
@@ -140,11 +146,18 @@ const WRITTEN: [&str; 18] = [
     r#"{"do":"wait"}"#,
     r#"{"do":"task","name":"比较价格"}"#,
     r#"{"do":"take_note","text":"第一家 30 元"}"#,
+    r#"{"do":"watch","x":600,"y":80,"to_x":900,"to_y":200}"#,
 ];
 
 /// What to tell the model about a step the program could not read: `name` is what it called it. `tools`: the functions it was offered.
 pub fn how_to_write(name: &str, tools: &Value) -> String {
-    if let Some(i) = STEPS.iter().position(|s| *s == name) {
+    let offered = |name: &str| {
+        name != WATCH
+            || tools[0]["parameters"]["properties"]["steps"]["items"]["anyOf"]
+                .as_array()
+                .is_some_and(|steps| steps.iter().any(|step| step["properties"]["do"]["enum"][0] == WATCH))
+    };
+    if let Some(i) = STEPS.iter().position(|s| *s == name && offered(name)) {
         return format!("something in it is missing or of the wrong kind; this one is written like {}", WRITTEN[i]);
     }
     let function = tools.as_array().into_iter().flatten().find(|f| f["name"] == name && name != ACT);
@@ -153,7 +166,10 @@ pub fn how_to_write(name: &str, tools: &Value) -> String {
         return format!("something in it is missing or of the wrong kind; {name} needs {}", fields.join(", "));
     }
     let what = if name.is_empty() || name == ACT { "every step has to begin with \"do\" and its kind" } else { "there is no such step" };
-    format!("{what}. These are all there are, by example: {}. Pressing keys is always hotkey. A click with a key held down is three steps: hold, click, release", WRITTEN.join(" "))
+    format!(
+        "{what}. These are all there are, by example: {}. Pressing keys is always hotkey. A click with a key held down is three steps: hold, click, release",
+        WRITTEN[..WRITTEN.len() - !offered(WATCH) as usize].join(" ")
+    )
 }
 
 /// Longer waits are for `wait`, which looks at the screen meanwhile.
@@ -206,6 +222,7 @@ impl Action {
                 let part = corners.iter().all(Option::is_some).then(|| corners.map(|v| v.unwrap_or_default()));
                 Self::LookCloser { part: if corners.iter().any(Option::is_some) { Some(part?) } else { None } }
             }
+            WATCH => Self::Watch { part: [n("x")?, n("y")?, n("to_x")?, n("to_y")?] },
             "task" => Self::Task { name: maybe("name")? },
             "take_note" => Self::TakeNote { text: s("text")? },
             "reply" => {
@@ -375,6 +392,7 @@ impl Action {
             Self::LookBack { .. } => "查看之前的画面".into(),
             Self::LookCloser { part: None } => "请求清晰截图".into(),
             Self::LookCloser { .. } => "放大局部".into(),
+            Self::Watch { .. } => "留意一处的变化".into(),
             Self::Task { name } => name.as_ref().map_or("隐藏任务名".into(), |n| format!("任务“{n}”")),
             Self::TakeNote { text } => format!("记下：{text}"),
             Self::Reply { text, .. } => format!("回复：{text}"),
@@ -418,6 +436,7 @@ impl Action {
             Self::LookBack { pages } => format!("look_back({})", pages.iter().map(i32::to_string).collect::<Vec<_>>().join(", ")),
             Self::LookCloser { part: None } => "look_closer".into(),
             Self::LookCloser { part: Some([x, y, a, b]) } => format!("look_closer({x}, {y} to {a}, {b})"),
+            Self::Watch { part: [x, y, a, b] } => format!("watch({x}, {y} to {a}, {b})"),
             Self::Task { name } => name.as_ref().map_or("task(null)".into(), |n| format!("task({n:?})")),
             Self::TakeNote { text } => format!("take_note({text:?})"),
             Self::Reply { text, finished, .. } => format!("reply({text:?}, finished={finished})"),
@@ -557,12 +576,12 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
         json!({"type": "function", "name": name, "description": p.tool(name), "strict": true,
             "parameters": {"type": "object", "properties": props, "required": required, "additionalProperties": false}})
     };
-    let steps: Vec<Value> = STEPS.iter().map(|&name| {
+    let steps: Vec<Value> = STEPS.iter().filter(|&&name| name != WATCH || case.film).map(|&name| {
         let fields = match name {
             "click_element" | "focus_element" => json!({"id": element()}),
             "type_element" => json!({"id": element(), "text": string}),
             "scroll" => json!({"x": int, "y": int, "direction": {"type": "string", "enum": ["up", "down"]}, "notches": int}),
-            "drag" => json!({"x": int, "y": int, "to_x": int, "to_y": int}),
+            "drag" | WATCH => json!({"x": int, "y": int, "to_x": int, "to_y": int}),
             "type_text" | "take_note" => json!({"text": string}),
             "hotkey" | "hold" => json!({"keys": string}),
             "open_app" => json!({"name": string}),
@@ -579,7 +598,11 @@ pub fn tools(p: &Prompts, case: Case) -> Value {
         let about = p.tool(if name == "wait" { "act_wait" } else { name });
         json!({"type": "object", "description": about, "properties": props, "required": required, "additionalProperties": false})
     }).collect();
-    let mut all = vec![f(ACT, json!({"steps": {"type": "array", "items": {"anyOf": steps}}}))];
+    let mut act = f(ACT, json!({"steps": {"type": "array", "items": {"anyOf": steps}}}));
+    if case.film {
+        act["description"] = json!(format!("{}{}", p.tool(ACT), p.tool("act_film")));
+    }
+    let mut all = vec![act];
     if case.parts {
         all.push(f("look_closer", json!({"x": int, "y": int, "to_x": int, "to_y": int})));
     } else if case.small {
@@ -711,6 +734,28 @@ mod tests {
     }
 
     #[test]
+    fn watching_is_an_aside_and_is_only_offered_when_filming_is_on() {
+        let f = |name: &str, s: &str| Action::from_fields(name, &fields(s).closed).unwrap();
+        let w = f("watch", r#"{"x":560,"y":260,"to_x":760,"to_y":400}"#);
+        assert_eq!(w, Action::Watch { part: [560, 260, 760, 400] });
+        assert_eq!((w.describe().as_str(), w.label().as_str()), ("watch(560, 260 to 760, 400)", "留意一处的变化"));
+        assert!(aside(&w.name()) && !w.by_hand() && !w.private() && w.point().is_none());
+        let p = &Prompts::default();
+        let watch_in = |film| {
+            tools(p, Case { film, ..Case::default() })[0]["parameters"]["properties"]["steps"]["items"]["anyOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["properties"]["do"]["enum"][0] == "watch")
+        };
+        assert!(watch_in(true));
+        assert!(!watch_in(false));
+        let without = tools(p, Case { film: false, ..Case::default() });
+        assert!(how_to_write("watch", &without).contains("there is no such step"));
+        assert!(!how_to_write("click", &without).contains("\"do\":\"watch\""));
+    }
+
+    #[test]
     fn names_and_notes() {
         let f = |name: &str, s: &str| Action::from_fields(name, &fields(s).closed).unwrap();
         let a = f("task", r#"{"name":"查申请方法"}"#);
@@ -810,7 +855,7 @@ mod tests {
     #[test]
     fn tool_schemas_are_strict() {
         let p = &Prompts::default();
-        let case = |on: bool| Case { screens: on, small: on, parts: false, ask_first: on, elevated: false, whole: false };
+        let case = |on: bool| Case { screens: on, small: on, parts: false, ask_first: on, elevated: false, whole: false, film: true };
         let names = |on| tools(p, case(on)).as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         assert!(!names(false).contains(&"switch_display".into()), "nothing to switch with one display");
         assert!(!names(false).contains(&"ask_confirm".into()), "switched off by the user");

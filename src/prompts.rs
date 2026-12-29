@@ -31,6 +31,7 @@ const MARKS_NOW: &str = "has_marks";
 const MARKS_PAST: &str = "had_marks";
 const STREAMED: &str = "streaming";
 const WHOLE: &str = "push_to_talk";
+const FILM: &str = "film";
 
 /// What a provider of this make is delivered with.
 fn texts_for(api: Api) -> &'static [Text] {
@@ -57,6 +58,8 @@ pub struct Case {
     pub elevated: bool,
     /// Words come only when the user is through with a sentence, for nothing listens all the time.
     pub whole: bool,
+    /// The model may ask what came and went on the screen during the last seconds.
+    pub film: bool,
 }
 
 /// Texts by name, from one TOML file.
@@ -170,7 +173,7 @@ impl Prompts {
         let named = |folder: &str, all: &[Text], name: &str| Named::read(&format!("{folder}/{name}"), &get(folder, all, name)?, original(all, name));
         let own = texts_for(api);
         Ok(Self {
-            main: prompt(provider, own, "system.md", &[SMALL, ASK_FIRST, NOT_ADMIN, STREAMED, WHOLE])?,
+            main: prompt(provider, own, "system.md", &[SMALL, ASK_FIRST, NOT_ADMIN, STREAMED, WHOLE, FILM])?,
             quick: prompt(provider, own, "quick.md", &[MARKS_NOW, MARKS_PAST, STREAMED, WHOLE])?,
             watch: prompt(LIVE, &FOR_LIVE, "watch.md", &[])?,
             listen: prompt(LIVE, &FOR_LIVE, "listen.md", &[])?,
@@ -181,7 +184,10 @@ impl Prompts {
     }
 
     pub fn main(&self, c: Case) -> String {
-        pick(&self.main, &[(SMALL, c.small), (ASK_FIRST, c.ask_first), (NOT_ADMIN, !c.elevated), (STREAMED, !c.whole), (WHOLE, c.whole)])
+        pick(
+            &self.main,
+            &[(SMALL, c.small), (ASK_FIRST, c.ask_first), (NOT_ADMIN, !c.elevated), (STREAMED, !c.whole), (WHOLE, c.whole), (FILM, c.film)],
+        )
     }
 
     /// `marks`: something of ours is on the screen. `past`: something was.
@@ -294,7 +300,7 @@ pub fn read_text(path: &Path) -> Result<String> {
 mod tests {
     use super::*;
 
-    const ALL: Case = Case { screens: true, small: true, parts: false, ask_first: true, elevated: false, whole: false };
+    const ALL: Case = Case { screens: true, small: true, parts: false, ask_first: true, elevated: false, whole: false, film: false };
 
     fn folder(name: &str) -> Home {
         let dir = std::env::temp_dir().join(format!("auralis-{name}-{}", std::process::id()));
@@ -339,7 +345,7 @@ mod tests {
     fn every_example_can_be_carried_out() {
         use crate::action::{Action, WaitFor, fields, steps};
         let p = Prompts::of(Api::DeepSeek);
-        let t = p.main(Case { parts: true, whole: true, ..ALL });
+        let t = p.main(Case { parts: true, whole: true, film: true, ..ALL });
         let (mut kinds, mut all) = (std::collections::BTreeSet::new(), 0);
         for (i, _) in t.match_indices("{\"do\":") {
             // the first complete object from here on
@@ -352,17 +358,32 @@ mod tests {
             all += 1;
         }
         kinds.extend(["double_click", "right_click", "move"].into_iter().filter(|n| t.contains(n)).map(String::from));
-        assert_eq!((kinds.len(), all > 20), (18, true), "{kinds:?}");
-        assert!(kinds.iter().all(|k| p.tool("act").contains(k.as_str())));
+        assert_eq!((kinds.len(), all > 20), (19, true), "{kinds:?}");
+        assert!(kinds.iter().all(|k| (p.tool("act").to_string() + p.tool("act_film")).contains(k.as_str())));
         assert!(t.contains("look_closer") && Action::from_fields("wait", &fields(r#"{"do":"wait"}"#).closed) == Some(Action::Wait { on: WaitFor::Screen }));
         let other = Prompts::default().main(ALL);
         assert!(!other.contains("红圈") && !other.contains("\"do\""), "the other provider keeps its own words");
     }
 
+    #[test]
+    fn film_is_offered_and_explained_only_when_enabled() {
+        for api in [Api::OpenAi, Api::DeepSeek] {
+            let p = Prompts::of(api);
+            let on = p.main(Case { film: true, ..ALL });
+            let off = p.main(Case { film: false, ..ALL });
+            assert!(on.contains("watch") && on.contains("20 秒") && !on.contains("{{"), "{api:?}");
+            assert!(!off.contains("watch") && !off.contains("20 秒") && !off.contains("{{"), "{api:?}");
+            assert!(!p.tool("watch").is_empty() && !p.tool("act_film").is_empty());
+        }
+    }
+
     /// Wording that was removed on purpose and must not creep back in.
     #[test]
     fn the_prompt_describes_and_does_not_forbid() {
-        for (t, most) in [(Prompts::default().main(ALL), 3200), (Prompts::of(Api::DeepSeek).main(Case { whole: true, ..ALL }), 4400)] {
+        for (t, most) in [
+            (Prompts::default().main(Case { film: true, ..ALL }), 3800),
+            (Prompts::of(Api::DeepSeek).main(Case { whole: true, film: true, ..ALL }), 5000),
+        ] {
             for gone in ["绝不", "一律", "千万", "禁止", "dxdiag", "最多两次", "不要打开"] {
                 assert!(!t.contains(gone), "{gone}");
             }

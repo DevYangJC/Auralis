@@ -1,4 +1,6 @@
 //! The main loop between speech input, the model and the executor. Single-threaded state; everything else sends it events.
+// The screen-replay/watch integration in this file is adapted from SayHand's MIT-licensed `src/agent.rs`
+// (Copyright (c) 2026 Lenfaa); see LICENSE-SAYHAND.txt.
 use crate::action::{ACT, Action, Pen, WaitFor, aside, draws, ends_the_answer, fields};
 use crate::audio::{self, AudioEv, Source};
 use crate::capture;
@@ -21,7 +23,7 @@ use crate::sim::Sim;
 use crate::phrases;
 use crate::track::{Ids, News, Target, Tracker};
 use crate::uia::Snapshot;
-use crate::crops::{self, Whole};
+use crate::crops::{self, Strip, Whole};
 use serde_json::json;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -648,6 +650,15 @@ struct Head {
     known: Known,
 }
 
+/// A place whose looks the model wants to see with the next picture.
+struct Filmed {
+    flight: u64,
+    /// Two corners on the desktop.
+    part: [(i32, i32); 2],
+    /// When the picture was taken that the model had in front of it.
+    seen: Instant,
+}
+
 /// A task that is over, was put off or was stopped.
 struct Past {
     at: Instant,
@@ -926,6 +937,8 @@ pub struct Agent {
     sharp: bool,
     /// The part of the screen it wants to see enlarged, and the answer that asked for it.
     closer: Option<(u64, [i32; 4])>,
+    /// How a place has looked that the newest answer wanted to watch.
+    filmed: Option<Filmed>,
     /// What the user reads at the top of the screen.
     name: Option<String>,
     bar: Option<Bar>,
@@ -1056,6 +1069,7 @@ impl Agent {
             line_failed: Instant::now(),
             sharp: false,
             closer: None,
+            filmed: None,
             name: None,
             bar: None,
             greeted: now,
@@ -1703,7 +1717,10 @@ impl Agent {
         let small = self.vision.case.small && conn.is_some() && !self.sharp;
         let size = self.vision.size(&frame, small);
         let views = if looks { vec![] } else { self.views(&frame, size) };
-        let images = 1 + back.len() + views.len();
+        let film_started = Instant::now();
+        let film = if looks { None } else { self.film(&frame, size) };
+        let film_ms = film_started.elapsed().as_millis() as u64;
+        let images = 1 + back.len() + views.len() + film.as_ref().is_some_and(|f| !f.px.is_empty()) as usize;
         let Some(hold) = self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, images) else {
             return self.close_session("达到费用上限");
         };
@@ -1738,7 +1755,7 @@ impl Agent {
         let uia_count = uia_table.as_ref().map_or(0, |table| table.elements.len());
         let basis = Basis { frame: frame.clone(), foreground, marks: self.ink.watch.rev(), uia: uia_table.clone(), insist: false };
         let known = Known { task: self.task.id, heard: self.task.heard.len(), steps: self.task.steps.len(), frame: frame.clone(), sharp: !small || self.cfg.provider.small_height == FULL, page: self.pages.newest(), back: !back.is_empty(), think };
-        self.log.ev("ask", json!({"id": id, "why": why, "heard": self.task.heard.chars().count(), "images": images, "height": size.1, "parts": views.iter().map(|v| v.area).collect::<Vec<_>>(), "screen": frame.display + 1, "think": think, "uia": uia_count,
+        self.log.ev("ask", json!({"id": id, "why": why, "heard": self.task.heard.chars().count(), "images": images, "height": size.1, "parts": views.iter().map(|v| v.area).collect::<Vec<_>>(), "film": film.as_ref().map(|f| json!({"looks": f.looks, "size": f.size, "ms": film_ms})), "screen": frame.display + 1, "think": think, "uia": uia_count,
             "line": conn, "from": self.head.as_ref().map(|h| h.flight), "tokens": self.head.as_ref().map(|h| h.tokens)}));
         let layout = displays::layout(&self.view.displays(), frame.display);
         let mut text = match &self.head {
@@ -1761,7 +1778,11 @@ impl Agent {
             results: self.head.as_ref().map_or(vec![], |h| self.results(h)),
             thinking: self.head.as_ref().is_some_and(|h| h.known.think),
         });
-        self.launch(id, why, Ask { frame: Some(frame), back, text, marks: (false, false), views, think, size, link }, hold, basis, known);
+        if conn.is_none() && !looks {
+            // Nothing goes on from this answer, so nothing else would ever end the watched look.
+            self.filmed = None;
+        }
+        self.launch(id, why, Ask { frame: Some(frame), back, text, marks: (false, false), views, film, think, size, link }, hold, basis, known);
     }
 
     /// Parts of the screen that go along enlarged: what the model wanted to see, the place it has pressed without anything happening there,
@@ -1782,6 +1803,17 @@ impl Agent {
         let at = last.and_then(|s| s.point).map(|(x, y)| (x - frame.x, y - frame.y)).filter(|&(x, y)| x >= 0 && y >= 0 && x < frame.w as i32 && y < frame.h as i32);
         views.extend(at.filter(|_| b.show_press).map(|p| whole.pressed(p)));
         views
+    }
+
+    /// How the place has looked that the newest answer wanted to watch: since its picture if it did something, for what came of that is what
+    /// counts then, and otherwise as far back as is remembered.
+    fn film(&self, frame: &Frame, sent: (u32, u32)) -> Option<Strip> {
+        let f = self.filmed.as_ref().filter(|f| self.head.as_ref().is_none_or(|h| h.flight <= f.flight))?;
+        let did = self.task.steps.iter().any(|s| s.flight == f.flight && !s.mark);
+        let since = if did { f.seen } else { Instant::now().checked_sub(crate::replay::MEMORY).unwrap_or(f.seen) };
+        let whole = Whole { screen: (frame.w, frame.h), sent, scale: self.view.scale(frame.display) as f64 };
+        let part = [frame.from_desktop(f.part[0].0 as f32, f.part[0].1 as f32, sent), frame.from_desktop(f.part[1].0 as f32, f.part[1].1 as f32, sent)];
+        whole.film(&self.store, [part[0].0, part[0].1, part[1].0, part[1].1], since, !did)
     }
 
     /// What the user's own files say about the occasion of this question. `long`: so many answers since the last words, if that is to be said.
@@ -1951,6 +1983,7 @@ impl Agent {
             self.sharp = false;
         }
         self.closer.take_if(|c| c.0 < flight);
+        self.filmed.take_if(|f| f.flight < flight);
         self.fates.retain(|f| f.0 >= flight);
         self.head = Some(Head { flight, at, calls, tokens, compacted, known });
     }
@@ -2018,7 +2051,7 @@ impl Agent {
     }
 
     /// A name for the user or a note for later: neither done to the computer nor drawn.
-    fn jot(&mut self, flight: u64, call: String, a: Action) {
+    fn jot(&mut self, flight: u64, call: String, a: Action, size: (u32, u32)) {
         self.counter += 1;
         let (id, label) = (self.counter as usize, a.label());
         say!("◆ {label}");
@@ -2027,6 +2060,15 @@ impl Agent {
                 self.name = name.as_ref().map(|n| clip(n.trim(), 16)).filter(|n| !n.is_empty());
                 (self.halted, self.task.resting) = (false, false);
                 if name.is_some() { "shown at the top of the screen" } else { "taken away" }
+            }
+            Action::Watch { part: [x, y, a, b] } => {
+                if let Some(f) = self.flights.get(&flight).filter(|_| self.vision.case.film) {
+                    let on = |x, y| f.basis.frame.to_desktop(x, y, size);
+                    self.filmed = Some(Filmed { flight, part: [on(*x, *y), on(*a, *b)], seen: f.basis.frame.at });
+                }
+                // The next picture brings what there is to tell; it is no note to keep.
+                (self.task.engaged, self.task.touched) = (true, Instant::now());
+                return;
             }
             _ => "kept",
         };
@@ -2337,7 +2379,7 @@ impl Agent {
                     // whoever is at work may name and note things; an answer that comes too late may not
                     if self.acting.as_ref().is_none_or(|a| a.flight == id) && !f.looks() {
                         f.won = true;
-                        self.jot(id, call, action);
+                        self.jot(id, call, action, size);
                     }
                     return;
                 }
@@ -3326,7 +3368,7 @@ impl Agent {
     /// End the current task. It is kept, for the user may want to go on with it.
     fn stop_task(&mut self, why: &str) {
         self.drop_work();
-        (self.name, self.halted, self.sharp, self.closer) = (None, false, false, None);
+        (self.name, self.halted, self.sharp, self.closer, self.filmed) = (None, false, false, None, None);
         let by_user = matches!(why, SAID_STOP | HOTKEY_STOP | PRESSED_STOP);
         if by_user {
             // not even a look whether the texts on the screen are still needed
