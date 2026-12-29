@@ -256,6 +256,10 @@ fn optimization_environment(
         ("AURALIS_ENGINE_GO_ON_S", settings.go_on_s.to_string()),
         ("AURALIS_ENGINE_FILM", bool_flag(settings.film)),
         (
+            "AURALIS_ENGINE_EFFORT",
+            settings.deepseek_effort.as_str().into(),
+        ),
+        (
             "AURALIS_ENGINE_TWICE",
             bool_flag(settings.deepseek_twice),
         ),
@@ -830,6 +834,7 @@ mod tests {
         settings.proxy_url = "http://127.0.0.1:7890".into();
         settings.go_on_s = 5.5;
         settings.film = false;
+        settings.deepseek_effort = crate::settings::DeepSeekEffort::High;
         settings.deepseek_twice = false;
         settings.plain_after_ms = 1500;
         let mut command = Command::new("unused.exe");
@@ -839,6 +844,7 @@ mod tests {
             ("AURALIS_ENGINE_PROXY_URL", "http://127.0.0.1:7890"),
             ("AURALIS_ENGINE_GO_ON_S", "5.5"),
             ("AURALIS_ENGINE_FILM", "0"),
+            ("AURALIS_ENGINE_EFFORT", "high"),
             ("AURALIS_ENGINE_TWICE", "0"),
             ("AURALIS_ENGINE_PLAIN_AFTER_MS", "1500"),
         ] {

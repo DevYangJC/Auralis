@@ -1,6 +1,6 @@
 [package]
 name = "auralis"
-version = "0.2.3"
+version = "0.3.0"
 edition = "2024"
 description = "Auralis — a voice-first Windows desktop agent that sees the screen and acts precisely"
 repository = "https://github.com/DevYangJC/Auralis"

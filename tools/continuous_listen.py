@@ -1159,6 +1159,7 @@ _OPTIMIZATION_ENV_KEYS = (
     'AURALIS_ENGINE_PROXY_URL',
     'AURALIS_ENGINE_GO_ON_S',
     'AURALIS_ENGINE_FILM',
+    'AURALIS_ENGINE_EFFORT',
     'AURALIS_ENGINE_TWICE',
     'AURALIS_ENGINE_PLAIN_AFTER_MS',
 )
@@ -1356,6 +1357,13 @@ def _optimization_from_env():
         optimization['proxy'] = _validate_proxy_setting(
             env.get('AURALIS_ENGINE_PROXY_URL', '')
         )
+    if 'AURALIS_ENGINE_EFFORT' in env:
+        effort = env['AURALIS_ENGINE_EFFORT']
+        if effort not in {'none', 'low', 'high', 'max'}:
+            raise ValueError(
+                'AURALIS_ENGINE_EFFORT must be "none", "low", "high", or "max"'
+            )
+        optimization['effort'] = effort
     if 'AURALIS_ENGINE_GO_ON_S' in env:
         try:
             go_on_s = float(env['AURALIS_ENGINE_GO_ON_S'])
@@ -1575,6 +1583,7 @@ def _replace_provider_section(lines, profile, overrides=None):
         'halves',
         'twice',
         'plain_after_ms',
+        'effort',
     }
     values = {
         'api': profile['protocol'],
@@ -1586,6 +1595,9 @@ def _replace_provider_section(lines, profile, overrides=None):
         'transcribe': 'deepseek',
     }
     if profile['protocol'] == 'deepseek':
+        if 'effort' in overrides:
+            controlled.add('effort')
+            values['effort'] = overrides['effort']
         for name in ('twice', 'plain_after_ms'):
             if name in overrides:
                 controlled.add(name)
@@ -1648,7 +1660,7 @@ def _desktop_engine_config(profile, optimization=None):
     lines = _toml_statements(text)
     provider_overrides = {}
     if profile['protocol'] == 'deepseek':
-        for name in ('twice', 'plain_after_ms'):
+        for name in ('effort', 'twice', 'plain_after_ms'):
             if name in optimization:
                 provider_overrides[name] = optimization[name]
     lines = _replace_provider_section(lines, profile, provider_overrides)

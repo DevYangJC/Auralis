@@ -84,6 +84,27 @@ impl ProxyMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeepSeekEffort {
+    #[default]
+    None,
+    Low,
+    High,
+    Max,
+}
+
+impl DeepSeekEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Low => "low",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+}
+
 fn default_proxy_mode() -> ProxyMode {
     ProxyMode::System
 }
@@ -149,6 +170,7 @@ pub struct SettingsFile {
     pub proxy_url: String,
     pub go_on_s: f64,
     pub film: bool,
+    pub deepseek_effort: DeepSeekEffort,
     pub deepseek_twice: bool,
     pub plain_after_ms: u64,
 }
@@ -176,6 +198,7 @@ impl Default for SettingsFile {
             proxy_url: String::new(),
             go_on_s: DEFAULT_GO_ON_S,
             film: true,
+            deepseek_effort: DeepSeekEffort::None,
             deepseek_twice: true,
             plain_after_ms: DEFAULT_PLAIN_AFTER_MS,
         }
@@ -197,6 +220,7 @@ pub struct SettingsView {
     pub proxy_url: String,
     pub go_on_s: f64,
     pub film: bool,
+    pub deepseek_effort: DeepSeekEffort,
     pub deepseek_twice: bool,
     pub plain_after_ms: u64,
     pub hotkey: String,
@@ -223,6 +247,8 @@ pub struct SettingsUpdate {
     pub go_on_s: f64,
     #[serde(default = "default_enabled")]
     pub film: bool,
+    #[serde(default)]
+    pub deepseek_effort: DeepSeekEffort,
     #[serde(default = "default_enabled")]
     pub deepseek_twice: bool,
     #[serde(default = "default_plain_after_ms")]
@@ -434,6 +460,7 @@ pub fn view(paths: &Paths, file: &SettingsFile) -> SettingsView {
         proxy_url: file.proxy_url.clone(),
         go_on_s: file.go_on_s,
         film: file.film,
+        deepseek_effort: file.deepseek_effort,
         deepseek_twice: file.deepseek_twice,
         plain_after_ms: file.plain_after_ms,
         hotkey: "voice".into(),
@@ -465,6 +492,7 @@ pub fn save_launcher(paths: &Paths, update: SettingsUpdate) -> Result<SettingsVi
     file.proxy_url = update.proxy_url.trim().to_string();
     file.go_on_s = update.go_on_s;
     file.film = update.film;
+    file.deepseek_effort = update.deepseek_effort;
     file.deepseek_twice = update.deepseek_twice;
     file.plain_after_ms = update.plain_after_ms;
 
@@ -548,6 +576,7 @@ pub fn runtime_changed(previous: &SettingsFile, next: &SettingsFile) -> bool {
         || previous.proxy_url != next.proxy_url
         || previous.go_on_s != next.go_on_s
         || previous.film != next.film
+        || previous.deepseek_effort != next.deepseek_effort
         || previous.deepseek_twice != next.deepseek_twice
         || previous.plain_after_ms != next.plain_after_ms
 }
@@ -1226,6 +1255,7 @@ mod tests {
         assert_eq!(settings.proxy_url, "");
         assert_eq!(settings.go_on_s, DEFAULT_GO_ON_S);
         assert!(settings.film);
+        assert_eq!(settings.deepseek_effort, DeepSeekEffort::None);
         assert!(settings.deepseek_twice);
         assert_eq!(settings.plain_after_ms, DEFAULT_PLAIN_AFTER_MS);
         fs::remove_dir_all(paths.runtime).unwrap();
@@ -1246,6 +1276,7 @@ mod tests {
             proxy_url: "http://127.0.0.1:7890".into(),
             go_on_s: 5.5,
             film: false,
+            deepseek_effort: DeepSeekEffort::High,
             deepseek_twice: false,
             plain_after_ms: 0,
             voice_api_key: None,
@@ -1255,6 +1286,7 @@ mod tests {
         assert_eq!(saved.proxy_url, "http://127.0.0.1:7890");
         assert_eq!(saved.go_on_s, 5.5);
         assert!(!saved.film);
+        assert_eq!(saved.deepseek_effort, DeepSeekEffort::High);
         assert!(!saved.deepseek_twice);
         assert_eq!(saved.plain_after_ms, 0);
         let loaded = load(&paths);
@@ -1285,6 +1317,7 @@ mod tests {
         update.proxy_url.clear();
         update.go_on_s = DEFAULT_GO_ON_S;
         update.film = true;
+        update.deepseek_effort = DeepSeekEffort::None;
         update.deepseek_twice = true;
         update.plain_after_ms = DEFAULT_PLAIN_AFTER_MS;
         let baseline = save_launcher(&paths, update.clone()).unwrap();
@@ -1372,6 +1405,7 @@ mod tests {
                 proxy_url: String::new(),
                 go_on_s: DEFAULT_GO_ON_S,
                 film: true,
+                deepseek_effort: DeepSeekEffort::None,
                 deepseek_twice: true,
                 plain_after_ms: DEFAULT_PLAIN_AFTER_MS,
                 voice_api_key: None,

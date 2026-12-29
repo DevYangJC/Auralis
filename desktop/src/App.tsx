@@ -30,6 +30,7 @@ import { StatusOrb } from "./StatusOrb";
 import type {
   ChatgptLoginStatus,
   ConnectionResult,
+  DeepSeekEffort,
   LogEntry,
   ProxyMode,
   ProviderProfile,
@@ -53,6 +54,17 @@ const proxyModes: Array<{ id: ProxyMode; label: string; detail: string }> = [
   { id: "system", label: "跟随系统", detail: "复用 Windows 代理设置" },
   { id: "direct", label: "直连", detail: "完全关闭网络代理" },
   { id: "custom", label: "自定义", detail: "指定一台 HTTP 代理" },
+];
+
+const deepSeekEfforts: Array<{
+  id: DeepSeekEffort;
+  label: string;
+  detail: string;
+}> = [
+  { id: "none", label: "关闭", detail: "最快，适合大多数界面操作" },
+  { id: "low", label: "低", detail: "少量思考，延迟略有增加" },
+  { id: "high", label: "高", detail: "复杂任务更稳，响应更慢" },
+  { id: "max", label: "最大", detail: "深度规划，耗时与费用更高" },
 ];
 
 export default function App() {
@@ -741,6 +753,7 @@ type SettingsDraft = {
   proxyUrl: string;
   goOnS: number;
   film: boolean;
+  deepseekEffort: DeepSeekEffort;
   deepseekTwice: boolean;
   plainAfterMs: number;
   voiceApiKey: string;
@@ -769,6 +782,7 @@ function SettingsView({
       proxyUrl: settings.proxyUrl,
       goOnS: settings.goOnS,
       film: settings.film,
+      deepseekEffort: settings.deepseekEffort,
       deepseekTwice: settings.deepseekTwice,
       plainAfterMs: settings.plainAfterMs,
       voiceApiKey: "",
@@ -961,6 +975,31 @@ function SettingsView({
               <div className="subgroup-title">
                 <strong>执行节奏与成本</strong>
                 <span>保存后立即应用到新会话，并持久保留这些偏好。</span>
+              </div>
+              <div className="execution-field">
+                <div className="execution-label">
+                  <strong>DeepSeek 推理强度</strong>
+                  <span>只影响 DeepSeek 协议渠道的常规请求；无推理回退始终关闭推理。</span>
+                </div>
+                <div
+                  className="proxy-choice effort-choice"
+                  role="group"
+                  aria-label="DeepSeek 推理强度"
+                >
+                  {deepSeekEfforts.map(({ id, label, detail }) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className={`proxy-option ${draft.deepseekEffort === id ? "is-active" : ""}`}
+                      onClick={() => set("deepseekEffort", id)}
+                      aria-pressed={draft.deepseekEffort === id}
+                    >
+                      <span className="proxy-radio" aria-hidden="true" />
+                      <strong>{label}</strong>
+                      <em>{detail}</em>
+                    </button>
+                  ))}
+                </div>
               </div>
               <div className="field-grid">
                 <label className="field">
@@ -1238,6 +1277,7 @@ function runtimeSettingsChanged(settings: Settings, update: SettingsUpdate) {
     settings.proxyUrl !== update.proxyUrl.trim() ||
     settings.goOnS !== update.goOnS ||
     settings.film !== update.film ||
+    settings.deepseekEffort !== update.deepseekEffort ||
     settings.deepseekTwice !== update.deepseekTwice ||
     settings.plainAfterMs !== update.plainAfterMs
   );

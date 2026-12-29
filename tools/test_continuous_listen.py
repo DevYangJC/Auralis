@@ -1606,6 +1606,7 @@ class DesktopEngineConfigTests(unittest.TestCase):
             'AURALIS_ENGINE_PROXY_URL': 'http://127.0.0.1:7890',
             'AURALIS_ENGINE_GO_ON_S': '5.5',
             'AURALIS_ENGINE_FILM': '0',
+            'AURALIS_ENGINE_EFFORT': 'high',
             'AURALIS_ENGINE_TWICE': '0',
             'AURALIS_ENGINE_PLAIN_AFTER_MS': '2500',
         }
@@ -1616,6 +1617,7 @@ class DesktopEngineConfigTests(unittest.TestCase):
             '[model]\nprovider = "openai"\nfilm = true\n'
             '[provider.deepseek]\n'
             'model = "old-model"\ntwice = true\nplain_after_ms = 4000\n'
+            'effort = "low"\n'
         )
         configured = self.generate_config(
             source,
@@ -1623,6 +1625,7 @@ class DesktopEngineConfigTests(unittest.TestCase):
         )
         self.assertIn('[app]\nproxy = "http://127.0.0.1:7890"\n', configured)
         self.assertIn('film = false\n', configured)
+        self.assertIn('effort = "high"\n', configured)
         self.assertIn('twice = false\n', configured)
         self.assertIn('plain_after_ms = 2500\n', configured)
         self.assertIn('[session]\ngo_on_s = 5.5\n', configured)
@@ -1632,6 +1635,7 @@ class DesktopEngineConfigTests(unittest.TestCase):
         self.assertEqual(configured.count('[provider.deepseek]'), 1)
         self.assertNotIn('twice = true', configured)
         self.assertNotIn('plain_after_ms = 4000', configured)
+        self.assertNotIn('effort = "low"', configured)
 
     def test_openai_profile_ignores_and_removes_deepseek_racing_fields(self):
         environment = self.runtime_optimization_environment()
@@ -1647,6 +1651,7 @@ class DesktopEngineConfigTests(unittest.TestCase):
         configured = self.generate_config(
             '[model]\nprovider = "deepseek"\nfilm = true\n'
             '[provider.openai]\nmodel = "old"\ntwice = true\nplain_after_ms = 4000\n'
+            'effort = "low"\n'
             '[app]\nproxy = ""\n[session]\ngo_on_s = 3.0\n',
             environment,
         )
@@ -1655,6 +1660,7 @@ class DesktopEngineConfigTests(unittest.TestCase):
         self.assertIn('[session]\ngo_on_s = 5.5\n', configured)
         self.assertNotIn('twice', configured)
         self.assertNotIn('plain_after_ms', configured)
+        self.assertNotIn('effort', configured)
 
     def test_invalid_runtime_optimization_environment_never_replaces_previous_config(self):
         base = self.runtime_optimization_environment()
@@ -1675,6 +1681,8 @@ class DesktopEngineConfigTests(unittest.TestCase):
             ('AURALIS_ENGINE_GO_ON_S', 'later'),
             ('AURALIS_ENGINE_FILM', 'true'),
             ('AURALIS_ENGINE_FILM', '2'),
+            ('AURALIS_ENGINE_EFFORT', 'medium'),
+            ('AURALIS_ENGINE_EFFORT', ''),
             ('AURALIS_ENGINE_TWICE', 'yes'),
             ('AURALIS_ENGINE_PLAIN_AFTER_MS', '250'),
             ('AURALIS_ENGINE_PLAIN_AFTER_MS', '60001'),

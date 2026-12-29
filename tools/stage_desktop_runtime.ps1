@@ -47,6 +47,7 @@ $keep = @(
     "README.zh-CN.md",
     "LICENSE",
     "LICENSE-FREEFALL.txt",
+    "LICENSE-SAYHAND.txt",
     "THIRD-PARTY-LICENSES.txt",
     "CONTINUOUS-LISTEN.zh-CN.md"
 )

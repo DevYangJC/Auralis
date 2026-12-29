@@ -4,10 +4,10 @@ Auralis Desktop 把多渠道模型管理、持续监听、语音设置、状态�
 
 ## 下载与安装
 
-从 [GitHub Releases](https://github.com/DevYangJC/Auralis/releases) 下载 `Auralis-Setup-0.2.3-x64.exe` 和 `SHA256SUMS.txt`，在 PowerShell 中核对 SHA-256 后运行安装器：
+从 [GitHub Releases](https://github.com/DevYangJC/Auralis/releases) 下载 `Auralis-Setup-0.3.0-x64.exe` 和 `SHA256SUMS.txt`，在 PowerShell 中核对 SHA-256 后运行安装器：
 
 ```powershell
-Get-FileHash .\Auralis-Setup-0.2.3-x64.exe -Algorithm SHA256
+Get-FileHash .\Auralis-Setup-0.3.0-x64.exe -Algorithm SHA256
 ```
 
 安装器要求管理员权限，默认按“所有用户”安装，并可选择目标目录。它自带 Rust 引擎、Python 3.12 监听运行时、WebView2 安装策略以及桌面和开始菜单快捷方式。首次启动应用时 Windows 还会请求 UAC。当前安装包未做 Authenticode 代码签名，SmartScreen 提示时请先核对哈希，再选择“更多信息 → 仍要运行”。
@@ -41,6 +41,19 @@ ChatGPT 订阅凭据保存在 `%USERPROFILE%\.auralis\chatgpt.dat`，由 Windows
 - **关闭到托盘**：默认开启；关闭主窗口不会停止监听。
 - **固定标题栏**：标题栏固定在窗口上方，向下滚动内容后仍可拖动空白区或标题文字移动窗口。
 - **安全退出**：托盘退出、右上角电源按钮或未开启托盘驻留时的窗口关闭，都会先停止监听器。
+
+## 执行策略与网络
+
+**设置 → 执行策略与网络** 集中提供运行参数，不必手动编辑 TOML：
+
+- **网络代理**：跟随 Windows 系统代理、完全直连或填写自定义 HTTP 代理。操作模型 HTTP/WebSocket、ChatGPT 授权和实时对话共用该路由；DeepSeek ASR 转写保持独立连接。
+- **接管后自动恢复**：用户停手后等待多久自动继续；设为 `0` 时等待下一次语音。同一任务反复被接管时，实际等待会指数退避。
+- **内存画面回放**：开启后仅在内存保留约 20 秒画面变化供 `watch` 查看，上限 96 MB，不写磁盘。
+- **DeepSeek 推理强度**：提供关闭、低、高、最大四档，默认关闭以缩短延迟；该值仅影响 DeepSeek 协议渠道的常规请求，无推理回退始终关闭推理。
+- **DeepSeek 极速竞速**：开启后每张常规截图同时发送两份请求，首个安全动作生效；模型请求费用约增加一倍。
+- **无推理回退延迟**：填 `500–60000` 毫秒，超时后追加一次关闭推理的安全回退；填 `0` 可关闭。
+
+监听器正在运行时，修改这些运行参数并保存会先安全停止旧进程，再按新配置重启一次。界面备注的“新会话”指生成的 `desktop.engine.toml` 副本；本机的 `.env`、密钥与其他渠道配置继续保留。
 
 ## 开发
 

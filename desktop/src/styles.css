@@ -1300,6 +1300,35 @@ input:focus-visible {
   gap: 8px;
 }
 
+.effort-choice {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.execution-field {
+  margin-bottom: 12px;
+}
+
+.execution-label {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.execution-label strong {
+  color: var(--starlight);
+  font-size: 11px;
+  font-weight: 540;
+}
+
+.execution-label span {
+  color: var(--quiet);
+  font-size: 9px;
+  line-height: 1.4;
+  text-align: right;
+}
+
 .proxy-option {
   display: grid;
   grid-template-columns: 13px minmax(0, 1fr);
@@ -1842,6 +1871,20 @@ input:focus-visible {
 
   .proxy-choice {
     grid-template-columns: 1fr;
+  }
+
+  .effort-choice {
+    grid-template-columns: 1fr;
+  }
+
+  .execution-label {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .execution-label span {
+    text-align: left;
   }
 
   .settings-head {

@@ -109,6 +109,7 @@ foreach ($name in @(
     "README.zh-CN.md",
     "LICENSE",
     "LICENSE-FREEFALL.txt",
+    "LICENSE-SAYHAND.txt",
     "CONTINUOUS-LISTEN.zh-CN.md"
 )) {
     Copy-Item -LiteralPath (Join-Path $repo $name) -Destination (Join-Path $sourceRuntime $name) -Force
