@@ -30,6 +30,7 @@ mod overlay;
 mod phrases;
 mod pointer_lease;
 mod prompts;
+mod proxy;
 mod sim;
 mod track;
 mod transcriber;
@@ -485,6 +486,7 @@ async fn main() -> Result<()> {
     }
     let (provider, auth) = (args.value("--provider")?, args.value("--auth")?.map(|a| auth_mode(&a)).transpose()?);
     let cfg = config::Config::load(own.as_deref().unwrap_or(&home.settings()), provider.as_deref(), auth)?.beside(&home.0);
+    proxy::set(cfg.proxy.clone());
     if own.is_none() {
         for f in home.prepare_for(&cfg.provider.name, cfg.provider.api)? {
             println!("已创建 {f}");

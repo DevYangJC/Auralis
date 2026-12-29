@@ -199,10 +199,12 @@ impl Budget {
 section!(Screen { stop_button: bool = true, fps: u32 = 30, jpeg_quality: u8 = 85, quiet_ms: u64 = 150, first_change_ms: u64 = 350, max_settle_ms: u64 = 1500 });
 section!(Session { ask_first: bool = true, away_s: u64 = 1800, task_clear_s: u64 = 45, wait_screen_s: u64 = 600, check_steps: usize = 40 });
 section!(Log { dir: String = "logs".into(), text: bool = false, keep_days: u64 = 14, max_total_mb: u64 = 200 });
+section!(App { proxy: String = String::new() });
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub app: App,
     pub hotkeys: Hotkeys,
     pub audio: Audio,
     pub mouse: Mouse,
@@ -222,6 +224,9 @@ pub struct Config {
     /// The .env file that may hold keys.
     #[serde(skip)]
     pub env_file: std::path::PathBuf,
+    /// How outbound HTTP and WebSocket connections use a proxy.
+    #[serde(skip)]
+    pub proxy: crate::proxy::Mode,
 }
 
 impl Config {
@@ -251,6 +256,7 @@ impl Config {
 
     /// Find the provider that is wanted, and look whether it all can work.
     fn settle(mut self, auth: Option<AuthMode>) -> Result<Self, String> {
+        self.proxy = crate::proxy::parse(&self.app.proxy)?;
         self.provider = self.named(&self.model.provider)?;
         self.provider.auth = auth.unwrap_or(self.provider.auth);
         self.check()?;
@@ -426,6 +432,14 @@ mod tests {
             assert_eq!(format!("{a:?}"), format!("{b:?}"));
         }
         assert_eq!(format!("{:?}", read("").unwrap().provider), format!("{:?}", Config::default().provider));
+    }
+
+    #[test]
+    fn proxy_mode_is_parsed_from_app_settings() {
+        assert_eq!(read("").unwrap().proxy, crate::proxy::Mode::System);
+        assert_eq!(read("[app]\nproxy = \"none\"").unwrap().proxy, crate::proxy::Mode::Direct);
+        assert!(matches!(read("[app]\nproxy = \"127.0.0.1:7890\"").unwrap().proxy, crate::proxy::Mode::Fixed(_)));
+        assert!(read("[app]\nproxy = \"socks5://127.0.0.1:1080\"").is_err());
     }
 
     #[test]

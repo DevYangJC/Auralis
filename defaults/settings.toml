@@ -1,6 +1,9 @@
 # Read at startup. A missing key uses the default shown here; `auralis restore` resets this file.
 # API keys do not belong here: set the variable named by key_env, or put it into a .env file next to this file.
 
+[app]
+proxy = ""                         # "": follow Windows system proxy | "none": connect directly | HTTP proxy such as "127.0.0.1:7890"
+
 [model]
 provider = "openai"                # openai | deepseek | the name of a custom [provider.<name>]
 session = true                     # keep one conversation going; false: every request is self-contained
