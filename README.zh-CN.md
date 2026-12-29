@@ -60,10 +60,10 @@ Auralis 把品牌标志中的深夜蓝、极光青、冰蓝、紫与香槟金延
 
 ### Windows 一键安装（推荐）
 
-从 [GitHub Releases](https://github.com/DevYangJC/Auralis/releases) 下载 `Auralis-Setup-0.3.1-x64.exe` 和 `SHA256SUMS.txt`。安装包已经包含桌面控制台、Rust 引擎与 Python 监听器，普通用户不需要安装 Python、Rust 或单独启动三个进程。
+从 [GitHub Releases](https://github.com/DevYangJC/Auralis/releases) 下载 `Auralis-Setup-0.3.2-x64.exe` 和 `SHA256SUMS.txt`。安装包已经包含桌面控制台、Rust 引擎与 Python 监听器，普通用户不需要安装 Python、Rust 或单独启动三个进程。
 
 ```powershell
-Get-FileHash .\Auralis-Setup-0.3.1-x64.exe -Algorithm SHA256
+Get-FileHash .\Auralis-Setup-0.3.2-x64.exe -Algorithm SHA256
 ```
 
 核对哈希后双击安装，按提示允许管理员权限并选择安装目录。安装器默认按“所有用户”安装，并创建桌面与开始菜单快捷方式；首次启动 Auralis 时还会请求一次 UAC，以便执行需要管理员身份的操作。若 Windows 因安装包尚未做 Authenticode 签名而显示 SmartScreen，请先核对上面的 SHA-256，再选择“更多信息 → 仍要运行”。
@@ -132,7 +132,7 @@ DEEPSEEK_API_KEY=your-key-here
 
 ### 运行环境
 
-普通用户请从 [Releases](https://github.com/DevYangJC/Auralis/releases) 下载并运行 `Auralis-Setup-0.3.1-x64.exe`。安装器需要管理员权限，可安装到自定义目录；Microsoft Edge WebView2 Runtime 由 Tauri 安装器按系统缺失情况处理。卸载可使用 Windows“已安装的应用”或安装目录里的 `uninstall.exe`；升级与卸载不会主动删除 `%LOCALAPPDATA%\Auralis` 与 `%APPDATA%\com.auralis.desktop` 中的密钥、设置和日志，以便升级或重装后继续使用已配置的渠道。安装包本身只包含程序资源，不会打包本机 `.env`、设置文件或登录凭据。
+普通用户请从 [Releases](https://github.com/DevYangJC/Auralis/releases) 下载并运行 `Auralis-Setup-0.3.2-x64.exe`。安装器需要管理员权限，可安装到自定义目录；Microsoft Edge WebView2 Runtime 由 Tauri 安装器按系统缺失情况处理。卸载可使用 Windows“已安装的应用”或安装目录里的 `uninstall.exe`；升级与卸载不会主动删除 `%LOCALAPPDATA%\Auralis` 与 `%APPDATA%\com.auralis.desktop` 中的密钥、设置和日志，以便升级或重装后继续使用已配置的渠道。安装包本身只包含程序资源，不会打包本机 `.env`、设置文件或登录凭据。
 
 只想使用命令行引擎的高级用户可以克隆仓库，并按下方“编译工具链”自行构建 `auralis.exe`。该可执行文件没有代码签名，首次运行时 Windows 可能弹出提示。
 

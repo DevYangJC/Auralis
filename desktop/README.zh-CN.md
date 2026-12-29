@@ -4,10 +4,10 @@ Auralis Desktop 把多渠道模型管理、持续监听、语音设置、状态�
 
 ## 下载与安装
 
-从 [GitHub Releases](https://github.com/DevYangJC/Auralis/releases) 下载 `Auralis-Setup-0.3.1-x64.exe` 和 `SHA256SUMS.txt`，在 PowerShell 中核对 SHA-256 后运行安装器：
+从 [GitHub Releases](https://github.com/DevYangJC/Auralis/releases) 下载 `Auralis-Setup-0.3.2-x64.exe` 和 `SHA256SUMS.txt`，在 PowerShell 中核对 SHA-256 后运行安装器：
 
 ```powershell
-Get-FileHash .\Auralis-Setup-0.3.1-x64.exe -Algorithm SHA256
+Get-FileHash .\Auralis-Setup-0.3.2-x64.exe -Algorithm SHA256
 ```
 
 安装器要求管理员权限，默认按“所有用户”安装，并可选择目标目录。它自带 Rust 引擎、Python 3.12 监听运行时、WebView2 安装策略以及桌面和开始菜单快捷方式。首次启动应用时 Windows 还会请求 UAC。当前安装包未做 Authenticode 代码签名，SmartScreen 提示时请先核对哈希，再选择“更多信息 → 仍要运行”。
