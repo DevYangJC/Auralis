@@ -27,7 +27,7 @@ transcribe = "openai"              # speech to text for push to talk: openai | d
 
 [provider.deepseek]
 model = "deepseek-flash"           # needs image input
-effort = "low"                     # none | low | high | max. Text-only requests always use none
+effort = "none"                    # none | low | high | max. Text-only requests always use none
 think = "high"                     # only with live
 small_height = 0                   # 0: the largest size DeepSeek does not scale down (1722x966 for 16:9)
 show_press = true                  # after a click without visible change, attach an enlarged crop of that spot
