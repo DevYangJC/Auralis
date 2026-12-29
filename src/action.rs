@@ -918,6 +918,7 @@ mod tests {
             Action::SwitchDisplay { screen: 2 },
             Action::LookBack { pages: vec![1] },
             Action::LookCloser { part: None },
+            Action::Watch { part: [0, 0, 10, 10] },
             Action::Task { name: Some("task".into()) },
             Action::TakeNote { text: "note".into() },
             Action::Reply { near: None, look: Look::default(), stay: Stay::Long, text: "done".into(), finished: true },
