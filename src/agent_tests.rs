@@ -43,7 +43,10 @@ fn whole_rig(name: &str, log_text: bool) -> Rig {
 
 fn rig_with_log(name: &str, log_text: bool) -> Rig {
     let dir = std::env::temp_dir().join(format!("auralis-agent-{name}-{}", std::process::id()));
-    let cfg = Config::default();
+    let mut cfg = Config::default();
+    // Most tests script one provider request at a time. The racing/fallback paths opt in explicitly.
+    cfg.provider.twice = false;
+    cfg.provider.plain_after_ms = 0;
     let log = Log::open(&dir, log_text).unwrap();
     let ledger = Ledger::open(&dir.join("costs.jsonl"), Budget { daily_usd: 1.0, total_usd: 0.0 }, Default::default()).unwrap();
     let key = Key::fake("test");

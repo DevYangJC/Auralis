@@ -47,6 +47,7 @@ pub struct Place {
 }
 
 /// A question over the line.
+#[derive(Clone)]
 pub struct Link {
     pub conn: u64,
     /// The answer it goes on from; None: a conversation begins with it.
@@ -57,6 +58,7 @@ pub struct Link {
     pub thinking: bool,
 }
 
+#[derive(Clone)]
 pub struct Ask {
     /// None: a quick question that only needs the words.
     pub frame: Option<Arc<Frame>>,
@@ -69,6 +71,8 @@ pub struct Ask {
     pub views: Vec<View>,
     /// Take the time to plan before answering.
     pub think: bool,
+    /// Retry without model reasoning, even when the provider normally reasons a little before acting.
+    pub plain: bool,
     /// The size of the picture.
     pub size: (u32, u32),
     /// None: a question that stands for itself.
@@ -78,7 +82,12 @@ pub struct Ask {
 impl Ask {
     /// A question that only needs the words.
     pub fn quick(text: String, marks: (bool, bool)) -> Self {
-        Self { frame: None, back: vec![], text, marks, views: vec![], think: false, size: (1920, 1080), link: None }
+        Self { frame: None, back: vec![], text, marks, views: vec![], think: false, plain: false, size: (1920, 1080), link: None }
+    }
+
+    /// The number of screenshots carried by this question.
+    pub fn images(&self) -> usize {
+        usize::from(self.frame.is_some()) + self.back.len() + self.views.len()
     }
 }
 
@@ -516,7 +525,7 @@ impl Vision {
         // OpenAI remembers the conversation: the setting it began with stays, or everything before would have to be read anew
         let remembers = m.api == Api::OpenAi;
         // a quick question has to be quick
-        let effort = if !remembers && a.frame.is_none() { "none" } else if a.think && (a.link.is_none() || !remembers) { &m.think } else { &m.effort };
+        let effort = if !remembers && (a.frame.is_none() || a.plain) { "none" } else if a.think && (a.link.is_none() || !remembers) { &m.think } else { &m.effort };
         let mut b = json!({"model": m.model, "stream": true, "reasoning": {"effort": effort}, "tool_choice": "required"});
         let mut set = |k: &str, v: Value| drop(b.as_object_mut().expect("object").insert(k.into(), v));
         if remembers {
@@ -1106,5 +1115,34 @@ mod tests {
         assert!(vision.told(&json!({"type": "error", "status": 401, "error": {"code": "x"}})).is_ok() && line.number().is_none() && plan.stopped().is_none());
         drop((vision, line));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_plain_deepseek_retry_forces_no_reasoning_even_when_configured_to_think() {
+        let provider = Provider { api: Api::DeepSeek, effort: "low".into(), think: "high".into(), ..Provider::default() };
+        let vision = Vision {
+            http: client().unwrap(),
+            auth: Auth::Key(crate::key::Key::fake("test")),
+            provider,
+            quality: 85,
+            prompts: Arc::default(),
+            case: Case::default(),
+            line: None,
+            cache: Default::default(),
+        };
+        let ask = Ask {
+            frame: Some(Arc::new(crate::frame::tests::flat(64, 36, 9))),
+            size: (64, 36),
+            think: true,
+            ..Ask::quick("look".into(), (false, false))
+        };
+        let pictures = Pictures::default();
+        assert_eq!(vision.body(&ask, &pictures)["reasoning"]["effort"], "high", "the full request keeps its reasoning");
+        let plain = Ask { plain: true, ..ask.clone() };
+        assert_eq!(vision.body(&plain, &pictures)["reasoning"]["effort"], "none", "the fallback never reasons");
+        let plain_quick = Ask { frame: None, plain: true, ..ask };
+        assert_eq!(vision.body(&plain_quick, &pictures)["reasoning"]["effort"], "none");
+        assert_eq!(Ask::quick(String::new(), (false, false)).images(), 0);
+        assert_eq!(plain.images(), 1);
     }
 }

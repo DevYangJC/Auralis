@@ -685,6 +685,8 @@ struct Flight {
     hedged: bool,
     /// Asked to think first.
     think: bool,
+    /// Copies and a plain retry of one question share a race group. The first valid action cancels the rest.
+    race: Option<u64>,
     waits: Option<WaitFor>,
     /// Newest sign that more steps of this answer are on their way.
     alive: Instant,
@@ -694,6 +696,10 @@ struct Flight {
     misread: bool,
     /// So many milliseconds until it began to do something.
     first: Option<u64>,
+    /// The full question, kept so a slow request can be retried as a plain one.
+    ask: Option<Ask>,
+    /// Asked without model reasoning because the full request stayed silent for too long.
+    plain: bool,
 }
 
 impl Drop for Flight {
@@ -1761,7 +1767,145 @@ impl Agent {
             results: self.head.as_ref().map_or(vec![], |h| self.results(h)),
             thinking: self.head.as_ref().is_some_and(|h| h.known.think),
         });
-        self.launch(id, why, Ask { frame: Some(frame), back, text, marks: (false, false), views, think, size, link }, hold, basis, known);
+        let ask = Ask { frame: Some(frame), back, text, marks: (false, false), views, think, plain: false, size, link };
+        let eligible = !looks && !matches!(why, "hedge" | "meanwhile");
+        let twin_hold = (eligible && self.cfg.provider.twice)
+            .then(|| self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, images))
+            .flatten();
+        let again = (eligible && self.cfg.provider.plain_after_ms > 0 && !think).then(|| ask.clone());
+        let racing = twin_hold.is_some() || again.is_some();
+        let race = racing.then_some(id);
+        let mut sent = vec![id];
+        if let Some(twin_hold) = twin_hold {
+            let twin = self.next_id();
+            self.log.ev("twin", json!({"id": twin, "of": id}));
+            self.launch(twin, why, ask.clone(), twin_hold, basis.clone(), known.clone(), true);
+            sent.push(twin);
+        }
+        self.launch(id, why, ask, hold, basis, known, racing);
+        for pid in sent {
+            if let Some(f) = self.flights.get_mut(&pid) {
+                f.race = race;
+                f.ask = again.clone();
+                // The new race/fallback logic replaces the legacy hedge for these requests.
+                f.hedged = racing;
+            }
+        }
+    }
+
+    /// A request that has produced no action for a while gets one plain retry over the same screenshot.
+    /// That retry may only take a safe mouse/keyboard action or make a harmless visual change; see `sure`.
+    fn ask_plainly(&mut self) {
+        let after = Duration::from_millis(self.cfg.provider.plain_after_ms);
+        let busy = self.acting.is_some()
+            || self.marking.is_some()
+            || self.paused.is_some()
+            || self.confirm.is_some()
+            || self.look.is_some()
+            || self.held.is_some()
+            || self.task.finished.is_some();
+        if after.is_zero() || busy || self.flights.values().any(|f| f.plain) {
+            return;
+        }
+        let now = Instant::now();
+        let candidate = self.flights.iter().filter_map(|(&id, f)| {
+            let race = f.race?;
+            if f.quick || f.plain || f.got || f.ask.is_none() {
+                return None;
+            }
+            let group: Vec<_> = self.flights.values().filter(|g| g.race == Some(race)).collect();
+            if group.is_empty() || group.iter().any(|g| g.plain || g.got || g.ask.is_none()) {
+                return None;
+            }
+            let waited = group.iter().map(|g| g.t0).min()?.elapsed();
+            (waited > after).then_some((id, race, waited.as_millis() as u64))
+        }).min_by_key(|(_, _, ms)| *ms);
+        let Some((of, race, ms)) = candidate else { return };
+        let Some(f) = self.flights.get(&of) else { return };
+        let (why, mut ask, basis, known) = (f.why, f.ask.clone().expect("eligible"), f.basis.clone(), f.known.clone());
+        let front = self.observe_foreground(now);
+        if front != basis.foreground || !self.front.can_ask(now) {
+            return;
+        }
+        let Some(hold) = self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, ask.images()) else {
+            self.flights.values_mut().filter(|f| f.race == Some(race)).for_each(|f| f.ask = None);
+            return;
+        };
+        ask.plain = true;
+        let id = self.next_id();
+        self.log.ev("plain", json!({"id": id, "of": of, "race": race, "ms": ms}));
+        self.launch(id, why, ask, hold, basis, known, true);
+        if let Some(f) = self.flights.get_mut(&id) {
+            (f.plain, f.hedged, f.race, f.ask) = (true, true, Some(race), None);
+        }
+        self.flights.values_mut().filter(|f| f.race == Some(race)).for_each(|f| (f.ask, f.hedged) = (None, true));
+    }
+
+    /// Whether an event from a plain retry is a safe move that may win immediately.
+    fn plain_moves(e: &ModelEv) -> bool {
+        match e {
+            ModelEv::Aim { .. } => true,
+            ModelEv::Growing { action } => action.safe_without_thinking(),
+            ModelEv::Call { action, .. } => action.safe_without_thinking(),
+            _ => false,
+        }
+    }
+
+    /// Gate a plain retry. It can win with a safe mouse/keyboard action or a harmless visual change,
+    /// but it may never conclude the task, ask for confirmation, change task state, wait, or navigate away.
+    fn sure(&mut self, id: u64, size: (u32, u32), e: ModelEv) {
+        match &e {
+            ModelEv::Coming => {
+                if let Some(f) = self.flights.get_mut(&id) {
+                    f.alive = Instant::now();
+                }
+                return;
+            }
+            ModelEv::Alive => return,
+            _ => {}
+        }
+        let won = self.flights.get(&id).is_some_and(|f| f.won);
+        if won && matches!(&e, ModelEv::End { .. } | ModelEv::Failed(_)) {
+            return self.on_model_inner(id, size, e);
+        }
+        if Self::plain_moves(&e) {
+            return self.on_model_inner(id, size, e);
+        }
+        if let ModelEv::End { ms, usd, calls, .. } = e {
+            let names: Vec<_> = calls.iter().map(|c| c.1.as_str()).collect();
+            let elapsed = self.flights.remove(&id).map_or(0, |f| f.t0.elapsed().as_millis() as u64);
+            self.log.ev("plain_ended", json!({"id": id, "ms": ms, "usd": usd, "calls": names, "after_ms": elapsed}));
+            self.retry_after_plain();
+            return;
+        }
+        if let ModelEv::Failed(err) = e {
+            let elapsed = self.flights.remove(&id).map_or(0, |f| f.t0.elapsed().as_millis() as u64);
+            self.log.ev("plain_failed", json!({"id": id, "ms": elapsed, "error": err}));
+            self.retry_after_plain();
+            return;
+        }
+        match e {
+            ModelEv::Growing { action } if action.safe_without_thinking() => {}
+            ModelEv::Growing { action } => self.log.ev("plain_ignored", json!({"id": id, "action": action.name()})),
+            ModelEv::Call { action, .. } => self.log.ev("plain_ignored", json!({"id": id, "action": action.name()})),
+            ModelEv::Misread { name, .. } => self.log.ev("plain_ignored", json!({"id": id, "action": name})),
+            _ => {}
+        }
+    }
+
+    /// A plain retry never concludes a task. If the full request has already failed and the fallback
+    /// also had nothing usable to do, hand the task back to the normal retry path.
+    fn retry_after_plain(&mut self) {
+        let idle = !self.flights.values().any(|f| !f.quick)
+            && self.acting.is_none()
+            && self.marking.is_none()
+            && self.confirm.is_none()
+            && self.look.is_none()
+            && self.task.finished.is_none()
+            && self.task.trouble > 0;
+        if idle {
+            self.once_more("retry", "模型多次返回无效步骤");
+        }
     }
 
     /// Parts of the screen that go along enlarged: what the model wanted to see, the place it has pressed without anything happening there,
@@ -2142,7 +2286,7 @@ impl Agent {
         let basis = Basis { frame, foreground, marks: seen.rev, uia: None, insist: false };
         self.log.ev("ask", json!({"id": id, "why": "quick", "heard": self.task.heard.chars().count(), "images": 0}));
         let text = self.task.quick_prompt() + &Self::quick_marks(&seen);
-        self.launch(id, "quick", Ask::quick(text, marks), hold, basis, known);
+        self.launch(id, "quick", Ask::quick(text, marks), hold, basis, known, false);
     }
 
     /// Try one exact, low-risk command without starting a model request. It still claims a `Flight`, creates the normal `Acting` row,
@@ -2198,11 +2342,14 @@ impl Agent {
                 used: false,
                 hedged: true,
                 think: false,
+                race: None,
                 waits: None,
                 alive: now,
                 heard_of: now,
                 misread: false,
                 first: None,
+                ask: None,
+                plain: false,
             },
         );
         if !self.claim(id) {
@@ -2231,7 +2378,7 @@ impl Agent {
         true
     }
 
-    fn launch(&mut self, id: u64, why: &'static str, ask: Ask, hold: Hold, basis: Basis, known: Known) {
+    fn launch(&mut self, id: u64, why: &'static str, ask: Ask, hold: Hold, basis: Basis, known: Known, force_abort: bool) {
         let (quick, think, lined) = (ask.frame.is_none(), ask.think, ask.link.is_some());
         if !quick {
             self.front.launched();
@@ -2239,8 +2386,9 @@ impl Agent {
         }
         let (vision, tx) = (self.vision.clone(), self.tx.clone());
         let h = tokio::spawn(async move { vision.ask(ask, hold, |size, e| drop(tx.send(Ev::Model(id, size, e)))).await });
-        let abort = (!lined).then(|| h.abort_handle());
-        self.flights.insert(id, Flight { t0: Instant::now(), why, basis, abort, known, won: false, quick, instant: None, got: false, used: false, hedged: false, think, waits: None, alive: Instant::now(), heard_of: Instant::now(), misread: false, first: None });
+        // OpenAI's open connection is drained for exact billing; DeepSeek's stateless HTTP copies may cancel at once.
+        let abort = (!lined || force_abort).then(|| h.abort_handle());
+        self.flights.insert(id, Flight { t0: Instant::now(), why, basis, abort, known, won: false, quick, instant: None, got: false, used: false, hedged: false, think, race: None, waits: None, alive: Instant::now(), heard_of: Instant::now(), misread: false, first: None, ask: None, plain: false });
     }
 
     fn foreground(&self) -> u64 {
@@ -2276,15 +2424,30 @@ impl Agent {
         true
     }
 
+    /// The first decisive answer to a race group cancels its other requests, even when it decides something without claiming the executor.
+    fn drop_rivals(&mut self, id: u64) {
+        let Some(race) = self.flights.get(&id).and_then(|f| f.race) else { return };
+        self.flights.retain(|&k, f| k == id || f.race != Some(race));
+    }
+
     fn on_model(&mut self, id: u64, size: (u32, u32), e: ModelEv) {
+        if self.flights.get(&id).is_some_and(|f| f.plain) {
+            if let Some(f) = self.flights.get_mut(&id) {
+                f.heard_of = Instant::now();
+                f.alive = f.heard_of;
+            }
+            return self.sure(id, size, e);
+        }
+        self.on_model_inner(id, size, e);
+    }
+
+    fn on_model_inner(&mut self, id: u64, size: (u32, u32), e: ModelEv) {
         let foreground = self.observe_foreground(Instant::now());
         let answered = self.flights.get(&id).is_some_and(|f| !f.quick && f.basis.foreground == foreground && (f.got || matches!(&e, ModelEv::End { .. })));
         if answered {
             self.front.recovered();
         }
-        // nobody else is at work, or this answer has been drawing so far
-        let mine = self.acting.as_ref().is_none_or(|a| a.flight == id && a.running.is_none() && self.marking.is_some());
-        let Some(f) = self.flights.get_mut(&id) else {
+        if !self.flights.contains_key(&id) {
             // given up before its end, but the conversation can go on from it
             if let ModelEv::End { calls, tokens, place, .. } = e
                 && let Some(known) = self.tails.remove(&id)
@@ -2292,12 +2455,18 @@ impl Agent {
                 self.adopt(id, known, place, calls, tokens);
             }
             return;
-        };
+        }
+        let race = self.flights[&id].race;
+        let another_same = race.is_some() && self.flights.iter().any(|(&k, f)| k != id && f.race == race);
+        let another_twin = race.is_some() && self.flights.iter().any(|(&k, f)| k != id && f.race == race && !f.quick && !f.plain);
+        // nobody else is at work, or this answer has been drawing so far
+        let mine = self.acting.as_ref().is_none_or(|a| a.flight == id && a.running.is_none() && self.marking.is_some());
+        let Some(f) = self.flights.get_mut(&id) else { return };
         f.heard_of = Instant::now();
         // the user has the mouse, or only the marks are in question
         let only_marks = self.paused.is_some() || f.looks();
         let (ms, frame) = (f.t0.elapsed().as_millis() as u64, f.basis.frame.clone());
-        let (words, thought) = (f.known.heard, f.think);
+        let (words, thought, plain) = (f.known.heard, f.think, f.plain);
         if matches!(e, ModelEv::Aim { .. } | ModelEv::Growing { .. } | ModelEv::Call { .. }) {
             f.first.get_or_insert(ms);
         }
@@ -2315,11 +2484,17 @@ impl Agent {
             ModelEv::Misread { name, written, call } => {
                 f.got = true;
                 let fields: Vec<_> = fields(&written).closed.into_iter().map(|f| f.0).collect();
+                if another_same {
+                    f.misread = true;
+                    self.log.ev("misread_ignored", json!({"id": id, "ms": ms, "name": clip(&name, 40), "fields": fields}));
+                    return;
+                }
                 self.log.ev("misread", json!({"id": id, "ms": ms, "name": clip(&name, 40), "fields": fields}));
                 // only the answer that is being carried out is worth correcting
                 if !f.quick && self.acting.as_ref().is_none_or(|a| a.flight == id) {
                     (f.won, f.misread) = (true, true);
                     self.cannot_read(id, &name, &written, call);
+                    self.drop_rivals(id);
                 }
             }
             // after a step there is no drawing without a look
@@ -2337,6 +2512,7 @@ impl Agent {
                     // whoever is at work may name and note things; an answer that comes too late may not
                     if self.acting.as_ref().is_none_or(|a| a.flight == id) && !f.looks() {
                         f.won = true;
+                        self.drop_rivals(id);
                         self.jot(id, call, action);
                     }
                     return;
@@ -2353,16 +2529,23 @@ impl Agent {
                     Action::Wait { on } => {
                         if mine && !f.quick {
                             f.waits = Some(on);
+                            self.drop_rivals(id);
                         }
                     }
                     Action::Done => {
+                        let mut solved = false;
                         if mine && (f.why == TIDY || f.why == REVIEW && self.task.step) {
                             // the marks are fine, and the user goes on with what they show
                             f.won = true;
+                            solved = true;
                         } else if mine && !stale_words {
                             f.won = true;
+                            solved = true;
                             self.task.led_to(words, thought);
                             self.finish();
+                        }
+                        if solved {
+                            self.drop_rivals(id);
                         }
                     }
                     a if a.is_mark() => {
@@ -2370,7 +2553,7 @@ impl Agent {
                         let last = matches!(a, Action::Reply { finished: true, .. } | Action::Erase { only: true, .. } | Action::ShowAgain { .. });
                         if self.mark(id, a, size, Some(call)) {
                             self.task.led_to(words, thought);
-                            if last && !stale_words {
+                            if last && !stale_words && !plain {
                                 self.finish();
                             }
                         }
@@ -2389,6 +2572,7 @@ impl Agent {
                         if mine && self.confirm.is_none() && !overtaken {
                             f.won = true;
                             self.task.led_to(words, thought);
+                            self.drop_rivals(id);
                             self.start_confirm(id, call, what);
                         }
                     }
@@ -2419,6 +2603,7 @@ impl Agent {
                         // stays refused until that different action succeeds.
                         (f.won, f.used) = (true, true);
                         self.task.led_to(words, thought);
+                        self.drop_rivals(id);
                         self.refuse_scroll(id, call, a);
                         self.task.resting = true;
                         self.task.touched = Instant::now();
@@ -2435,6 +2620,11 @@ impl Agent {
             }
             ModelEv::End { ms, usage, usd, tier, calls, tokens, place } => {
                 let names: Vec<_> = calls.iter().map(|c| c.1.as_str()).collect();
+                if another_twin && !f.won {
+                    self.flights.remove(&id);
+                    self.log.ev("twin_ended", json!({"id": id, "ms": ms, "calls": names}));
+                    return;
+                }
                 self.log.ev("answered", json!({"id": id, "ms": ms, "usage": usage, "usd": usd, "tier": tier, "calls": names, "tokens": tokens}));
                 let steps = names.iter().filter(|c| !draws(c) && !ends_the_answer(c) && !aside(c) && **c != "pause").count();
                 if steps > 0 && !f.quick {
@@ -2468,9 +2658,14 @@ impl Agent {
                 }
             }
             ModelEv::Failed(err) => {
-                self.log.ev("ask_failed", json!({"id": id, "ms": ms, "error": err}));
+                let failed = self.flights.remove(&id);
+                let quiet = another_twin && failed.as_ref().is_some_and(|f| !f.won);
+                self.log.ev(if quiet { "twin_failed" } else { "ask_failed" }, json!({"id": id, "ms": ms, "error": err}));
+                if quiet {
+                    return;
+                }
                 say!("模型请求失败：{err}");
-                let (quick, looks, lined) = self.flights.remove(&id).map_or((false, false, false), |f| (f.quick, f.looks(), f.abort.is_none()));
+                let (quick, looks, lined) = failed.map_or((false, false, false), |f| (f.quick, f.looks(), f.abort.is_none()));
                 if lined {
                     // An OpenAI WebSocket may have lost what it remembered. DeepSeek's local history survives transient HTTP failures;
                     // only a request the service conclusively refused starts a new conversation.
@@ -3708,10 +3903,12 @@ impl Agent {
         let hedge = Duration::from_millis(self.cfg.model.hedge_ms);
         // one that can be heard thinking is not late
         let (ponders, heard) = (self.cfg.provider.ponders(), self.vision.lenient());
-        let late = self.flights.values_mut().filter(|f| !f.quick && !f.think && !ponders && !f.looks() && !f.got && !f.hedged && if heard { f.heard_of } else { f.t0 }.elapsed() > hedge).map(|f| f.hedged = true).count();
+        let old_hedge = !self.cfg.provider.twice && self.cfg.provider.plain_after_ms == 0;
+        let late = if old_hedge { self.flights.values_mut().filter(|f| !f.quick && !f.think && !ponders && !f.looks() && !f.got && !f.hedged && if heard { f.heard_of } else { f.t0 }.elapsed() > hedge).map(|f| f.hedged = true).count() } else { 0 };
         if late > 0 && self.acting.is_none() {
             self.ask("hedge");
         }
+        self.ask_plainly();
 
         if self.session.as_ref().is_some_and(|s| s.up) {
             // a line that was lost or is too old is made anew before it is needed

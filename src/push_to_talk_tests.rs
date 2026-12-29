@@ -463,6 +463,275 @@ fn deepseek(r: &mut Rig, url: String) {
     // The scripted provider expects one request at a time; image encoding in an unoptimized test build can otherwise outlast the hedge delay.
     r.a.cfg.model.hedge_ms = 60_000;
     r.a.cfg.provider = provider;
+    r.a.cfg.provider.twice = false;
+    r.a.cfg.provider.plain_after_ms = 0;
+}
+
+fn latency(name: &str) -> Rig {
+    let mut r = held(name, None);
+    deepseek(&mut r, "http://127.0.0.1:9/".into());
+    r
+}
+
+#[tokio::test]
+async fn deepseek_twins_send_at_once_and_the_first_valid_action_wins() {
+    let mut r = latency("latency-twins");
+    r.a.cfg.provider.twice = true;
+    r.a.cfg.model.hedge_ms = 1;
+    r.type_in("点这个");
+
+    let mut ids: Vec<_> = r.a.flights.iter().filter(|(_, f)| !f.quick).map(|(&id, _)| id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids.len(), 2, "both copies are sent immediately");
+    let race = r.a.flights[&ids[0]].race.expect("a race group");
+    assert!(ids.iter().all(|id| r.a.flights[id].race == Some(race) && r.a.flights[id].hedged && !r.a.flights[id].plain));
+    std::thread::sleep(Duration::from_millis(20));
+    r.a.on_tick();
+    assert_eq!(r.a.flights.values().filter(|f| !f.quick).count(), 2, "the delayed hedge must not send a third copy");
+
+    let (winner, loser) = (ids[0], ids[1]);
+    r.reply(winner, Action::Click { x: 100, y: 100 });
+    r.reply(loser, Action::Click { x: 500, y: 500 });
+    assert_eq!(r.presses(), ["click(100, 100)"]);
+    assert_eq!(r.a.flights.values().filter(|f| !f.quick).count(), 1);
+    assert!(r.a.flights.contains_key(&winner) && !r.a.flights.contains_key(&loser));
+    assert_eq!(r.a.acting.as_ref().map(|a| a.flight), Some(winner));
+    assert_eq!(r.a.task.trouble, 0);
+
+    r.end(winner);
+    tokio::task::yield_now().await;
+    assert!(r.a.ledger.model() > 0.0, "both holds are accounted for, including the cancelled twin");
+}
+
+#[tokio::test]
+async fn one_failed_twin_stays_quiet_and_two_failures_retry_once() {
+    let mut r = latency("latency-twin-failures");
+    r.a.cfg.provider.twice = true;
+    r.type_in("点这个");
+    let mut ids: Vec<_> = r.a.flights.iter().filter(|(_, f)| !f.quick).map(|(&id, _)| id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids.len(), 2);
+
+    r.a.on_model(ids[0], (1920, 1080), ModelEv::Failed("connection lost".into()));
+    let log = r.written();
+    assert_eq!(log.matches("\"twin_failed\"").count(), 1);
+    assert_eq!(log.matches("\"ask_failed\"").count(), 0);
+    assert_eq!(r.a.task.trouble, 0);
+    assert_eq!(r.a.flights.iter().filter(|(_, f)| !f.quick).count(), 1);
+
+    r.a.on_model(ids[1], (1920, 1080), ModelEv::Failed("connection lost".into()));
+    let log = r.written();
+    assert_eq!(log.matches("\"twin_failed\"").count(), 1, "only the first failure is silent");
+    assert_eq!(log.matches("\"ask_failed\"").count(), 1, "the user sees one failure for the pair");
+    assert_eq!(r.a.task.trouble, 1);
+    let retried: Vec<_> = r.a.flights.iter().filter(|(_, f)| !f.quick).map(|(&id, _)| id).collect();
+    assert_eq!(retried.len(), 2, "one retried pair, not two retries");
+    assert!(retried.iter().all(|id| !ids.contains(id)));
+    assert!(retried.iter().all(|id| r.a.flights[id].race == r.a.flights[&retried[0]].race));
+}
+
+#[tokio::test]
+async fn an_empty_twin_end_is_silent_until_the_last_copy_ends() {
+    let mut r = latency("latency-twin-empty");
+    r.a.cfg.provider.twice = true;
+    r.type_in("点这个");
+    let mut ids: Vec<_> = r.a.flights.iter().filter(|(_, f)| !f.quick).map(|(&id, _)| id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids.len(), 2);
+
+    r.end(ids[0]);
+    assert_eq!(r.written().matches("\"twin_ended\"").count(), 1);
+    assert_eq!(r.a.task.trouble, 0);
+    assert_eq!(r.a.flights.values().filter(|f| !f.quick).count(), 1, "the other copy may still answer");
+    r.end(ids[1]);
+    assert_eq!(r.a.task.trouble, 1);
+    let retried: Vec<_> = r.a.flights.iter().filter(|(_, f)| !f.quick).map(|(&id, _)| id).collect();
+    assert_eq!(retried.len(), 2, "the pair triggers one retry");
+    assert!(retried.iter().all(|id| !ids.contains(id)));
+}
+
+#[tokio::test]
+async fn a_twin_pair_shares_one_safe_plain_retry() {
+    let mut r = latency("latency-twins-plain");
+    r.a.cfg.provider.twice = true;
+    r.a.cfg.provider.plain_after_ms = 40;
+    r.a.cfg.model.hedge_ms = 1;
+    r.type_in("点这个");
+    let ids: Vec<_> = r.a.flights.iter().filter(|(_, f)| !f.quick).map(|(&id, _)| id).collect();
+    assert_eq!(ids.len(), 2, "the pair starts together");
+
+    std::thread::sleep(Duration::from_millis(70));
+    r.a.on_tick();
+    let all: Vec<_> = r.a.flights.iter().filter(|(_, f)| !f.quick).map(|(&id, f)| (id, f)).collect();
+    assert_eq!(all.len(), 3, "one pair plus one shared fallback");
+    let plain: Vec<_> = all.iter().filter(|(_, f)| f.plain).map(|(id, _)| *id).collect();
+    assert_eq!(plain.len(), 1);
+    let race = r.a.flights[&plain[0]].race.expect("shared race group");
+    assert!(all.iter().all(|(_, f)| f.race == Some(race) && f.ask.is_none()));
+
+    r.reply(plain[0], Action::Click { x: 100, y: 100 });
+    assert_eq!(r.presses(), ["click(100, 100)"]);
+    assert!(ids.iter().all(|id| !r.a.flights.contains_key(id)), "the safe fallback cancels both slower copies");
+    assert!(r.a.flights.contains_key(&plain[0]));
+}
+
+/// One request that has produced nothing for too long, and its single plain retry: (first, second).
+fn plainly(r: &mut Rig, words: &str) -> (u64, u64) {
+    r.a.cfg.provider.twice = false;
+    r.a.cfg.provider.plain_after_ms = 40;
+    r.a.cfg.model.hedge_ms = 1;
+    r.type_in(words);
+    let first = r.flight();
+    let original_ask = r.a.flights[&first].ask.clone().expect("the original question can be retried");
+    let original_basis = r.a.flights[&first].basis.clone();
+    r.a.on_tick();
+    assert_eq!(r.a.flights.values().filter(|f| !f.quick).count(), 1, "the retry waits for the delay");
+    std::thread::sleep(Duration::from_millis(70));
+    r.a.on_model(first, (1920, 1080), ModelEv::Alive);
+    r.a.on_tick();
+    let second = r.flight();
+    assert!(second > first && r.a.flights[&second].plain && !r.a.flights[&first].plain);
+    assert_eq!(r.a.flights[&second].race, r.a.flights[&first].race);
+    assert!(r.a.flights[&first].ask.is_none(), "the plain retry is sent only once");
+    assert_eq!(r.a.flights.values().filter(|f| !f.quick).count(), 2, "the legacy hedge must not add a third copy");
+    let plain_basis = &r.a.flights[&second].basis;
+    assert!(Arc::ptr_eq(&original_ask.frame.as_ref().unwrap(), &plain_basis.frame));
+    assert!(Arc::ptr_eq(&original_basis.frame, &plain_basis.frame));
+    assert_eq!(original_basis.uia.as_ref().map(Arc::as_ptr), plain_basis.uia.as_ref().map(Arc::as_ptr));
+    assert!(r.written().contains("\"ev\":\"plain\""));
+    (first, second)
+}
+
+#[tokio::test]
+async fn a_slow_request_gets_a_plain_retry_and_its_safe_action_wins() {
+    let mut r = latency("latency-plain-click");
+    let (first, second) = plainly(&mut r, "点这个");
+    r.reply(second, Action::Click { x: 100, y: 100 });
+    assert_eq!(r.presses(), ["click(100, 100)"]);
+    assert!(!r.a.flights.contains_key(&first), "the slower original is cancelled");
+    assert!(r.a.flights.contains_key(&second));
+}
+
+#[tokio::test]
+async fn a_plain_retry_may_point_out_at_once() {
+    let mut r = latency("latency-plain-mark");
+    let (first, second) = plainly(&mut r, "第三行在哪");
+    let label = Action::Label { id: "l1".into(), x: 300, y: 200, with: None, look: Look::default(), stay: Stay::Long, text: "第三行".into() };
+    r.a.on_model(second, (1920, 1080), ModelEv::Growing { action: label.clone() });
+    assert!(!r.a.flights.contains_key(&first), "a safe growing mark cancels the slower full request");
+    assert_eq!(r.a.acting.as_ref().map(|a| a.flight), Some(second));
+    r.reply(second, label);
+    assert!(!r.a.flights.contains_key(&first));
+    assert!(r.a.task.steps.iter().any(|s| s.text.starts_with("label")));
+}
+
+#[tokio::test]
+async fn a_plain_retry_may_type_into_a_uia_element_with_the_same_snapshot() {
+    let mut r = latency("latency-plain-uia");
+    let frame = r.a.picture().expect("a picture");
+    let sent = r.a.vision.size(&frame, false);
+    let mut table = (*super::bound_uia(0)).clone();
+    table.sent = sent;
+    let table = Arc::new(table);
+    r.a.forced_uia = Some(table.clone());
+    let (first, second) = plainly(&mut r, "在消息框里输入 hello");
+    assert!(Arc::ptr_eq(r.a.flights[&first].basis.uia.as_ref().unwrap(), &table));
+    r.reply(second, Action::TypeElement { id: 2, text: "hello".into() });
+    let job = r.jobs.try_recv().expect("the element action is dispatched");
+    let Job::Do { action, basis, .. } = job else { panic!("a normal executor job") };
+    assert_eq!(action, Action::TypeElement { id: 2, text: "hello".into() });
+    assert!(Arc::ptr_eq(basis.uia.as_ref().unwrap(), &table), "the safe retry inherited the exact snapshot");
+    assert!(!r.a.flights.contains_key(&first));
+}
+
+#[tokio::test]
+async fn a_plain_retry_cannot_finish_or_redirect_while_the_original_is_still_thinking() {
+    let says = |text: &str| Action::Reply { near: None, look: Look::default(), stay: Stay::Long, text: text.into(), finished: true };
+    for (n, what) in [
+        Action::Done,
+        Action::Wait { on: WaitFor::User },
+        Action::AskConfirm { what: "ok?".into() },
+        Action::SwitchDisplay { screen: 2 },
+        Action::LookBack { pages: vec![1] },
+        Action::LookCloser { part: None },
+        Action::Task { name: Some("changed task".into()) },
+        Action::TakeNote { text: "三十".into() },
+        Action::Pause { ms: 300 },
+        Action::Erase { id: "l1".into(), only: true },
+        says("大约三十"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut r = latency(&format!("latency-plain-unsafe-{n}"));
+        let (first, second) = plainly(&mut r, "算一下");
+        r.reply(second, what.clone());
+        r.end(second);
+        assert!(r.a.task.finished.is_none() && r.a.task.steps.is_empty(), "{what:?}");
+        assert!(r.a.name.is_none() && r.a.confirm.is_none() && r.a.look.is_none(), "{what:?}");
+        assert!(r.a.acting.is_none() && r.jobs.try_recv().is_err(), "{what:?}");
+        assert!(r.a.flights.contains_key(&first) && !r.a.flights.contains_key(&second), "{what:?}");
+        assert!(r.written().contains("\"plain_ignored\""), "{what:?}");
+        std::thread::sleep(Duration::from_millis(70));
+        r.a.on_tick();
+        assert_eq!(r.a.flights.values().filter(|f| !f.quick).count(), 1, "the plain retry must not come again");
+
+        r.reply(first, Action::Click { x: 500, y: 500 });
+        assert_eq!(r.presses(), ["click(500, 500)"], "the thinking request still has the say");
+    }
+}
+
+#[tokio::test]
+async fn a_plain_failure_leaves_the_full_request_alone() {
+    let mut r = latency("latency-plain-failed");
+    let (first, second) = plainly(&mut r, "点这个");
+    r.a.on_model(second, (1920, 1080), ModelEv::Failed("fallback failed".into()));
+    assert!(r.a.flights.contains_key(&first));
+    assert!(!r.a.flights.contains_key(&second));
+    assert_eq!(r.a.task.trouble, 0);
+    assert!(!r.written().contains("\"ask_failed\"") && r.written().contains("\"plain_failed\""));
+    r.reply(first, Action::Click { x: 100, y: 100 });
+    assert_eq!(r.presses(), ["click(100, 100)"]);
+}
+
+#[tokio::test]
+async fn when_the_thinking_request_fails_the_plain_answer_still_cannot_finish() {
+    let mut r = latency("latency-plain-after-failure");
+    let (first, second) = plainly(&mut r, "点这个");
+    r.a.on_model(first, (1920, 1080), ModelEv::Failed("connection lost".into()));
+    assert!(r.a.flights.contains_key(&second));
+    r.reply(second, Action::Done);
+    r.end(second);
+    assert!(r.a.task.finished.is_none());
+    assert!(!r.a.flights.contains_key(&second));
+    let retry = r.flight();
+    assert_ne!(retry, first);
+    assert_ne!(retry, second);
+    assert_eq!(r.a.task.trouble, 1, "the ordinary retry path takes over once the fallback has ended");
+}
+
+#[tokio::test]
+async fn when_thinking_answers_first_the_plain_retry_is_dropped() {
+    let mut r = latency("latency-plain-late");
+    let (first, second) = plainly(&mut r, "点这个");
+    r.reply(second, Action::Done);
+    assert!(r.written().contains("\"plain_ignored\""));
+    r.reply(first, Action::Click { x: 100, y: 100 });
+    assert!(!r.a.flights.contains_key(&second));
+    assert!(r.a.task.finished.is_none());
+    assert_eq!(r.presses(), ["click(100, 100)"]);
+}
+
+#[tokio::test]
+async fn zero_disables_the_plain_retry() {
+    let mut r = latency("latency-plain-zero");
+    r.a.cfg.provider.plain_after_ms = 0;
+    r.type_in("点这个");
+    let first = r.flight();
+    std::thread::sleep(Duration::from_millis(70));
+    r.a.on_tick();
+    assert_eq!(r.a.flights.values().filter(|f| !f.quick).count(), 1);
+    assert!(r.a.flights.contains_key(&first));
 }
 
 /// Where a click on the picture that DeepSeek gets lands on a screen of 1920x1080.
@@ -575,7 +844,7 @@ async fn an_api_that_remembers_nothing_is_told_everything() {
         all.push(q);
     }
     let [first, second, broken, again, last] = all.as_slice() else { panic!("{} questions", all.len()) };
-    assert_eq!((&first["model"], &first["reasoning"], &first["tool_choice"]), (&json!("deepseek-flash"), &json!({"effort": "low"}), &json!("required")));
+    assert_eq!((&first["model"], &first["reasoning"], &first["tool_choice"]), (&json!("deepseek-flash"), &json!({"effort": "none"}), &json!("required")));
     assert!(["store", "service_tier", "previous_response_id", "parallel_tool_calls"].iter().all(|k| first.get(k).is_none()), "only what it knows");
     assert!(!first.to_string().contains("configuration_update"));
     assert!(texts(first).contains("点一下左边\nThat was said completely"));

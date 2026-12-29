@@ -262,6 +262,37 @@ impl Action {
         draws(&self.name())
     }
 
+    /// A mouse/keyboard step or a harmless visual change that a narrow, no-reasoning fallback
+    /// request may take. Waiting, confirmation, task notes, navigation between screens, and
+    /// ending the task remain with the full request.
+    pub fn safe_without_thinking(&self) -> bool {
+        matches!(
+            self,
+            Self::Click { .. }
+                | Self::ClickElement { .. }
+                | Self::FocusElement { .. }
+                | Self::TypeElement { .. }
+                | Self::DoubleClick { .. }
+                | Self::RightClick { .. }
+                | Self::Move { .. }
+                | Self::Drag { .. }
+                | Self::Hold { .. }
+                | Self::Release
+                | Self::Scroll { .. }
+                | Self::Type { .. }
+                | Self::Hotkey { .. }
+                | Self::OpenApp { .. }
+                | Self::Draw { .. }
+                | Self::Label { .. }
+                | Self::EditText { .. }
+                | Self::MoveMark { .. }
+                | Self::Erase { only: false, .. }
+                | Self::Restyle { .. }
+                | Self::ShowAgain { .. }
+                | Self::Reply { finished: false, .. }
+        )
+    }
+
     /// Presses a mouse button at a point.
     pub fn presses(&self) -> bool {
         matches!(self, Self::Click { .. } | Self::DoubleClick { .. } | Self::RightClick { .. } | Self::Drag { .. })
@@ -805,6 +836,50 @@ mod tests {
         let m = f("move_mark", r#"{"id":"r1","x":5,"y":6}"#);
         assert!(m.is_mark() && m.point().is_none() && m.describe() == "move_mark(\"r1\", 5, 6)", "not a step of the mouse");
         assert!(!Action::Done.is_mark() && !Action::Move { x: 1, y: 1 }.presses());
+    }
+
+    #[test]
+    fn plain_fallbacks_are_limited_to_safe_actions() {
+        let safe = [
+            Action::Click { x: 1, y: 2 },
+            Action::ClickElement { id: 1 },
+            Action::FocusElement { id: 2 },
+            Action::TypeElement { id: 3, text: "hello".into() },
+            Action::DoubleClick { x: 1, y: 2 },
+            Action::RightClick { x: 1, y: 2 },
+            Action::Move { x: 1, y: 2 },
+            Action::Drag { x: 1, y: 2, to: (3, 4) },
+            Action::Hold { keys: "ctrl".into() },
+            Action::Release,
+            Action::Scroll { x: 1, y: 2, down: true, notches: 3 },
+            Action::Type { text: "hello".into() },
+            Action::Hotkey { keys: "enter".into() },
+            Action::OpenApp { name: "Notepad".into() },
+            Action::Draw { id: "m".into(), pen: Pen::Box, look: Look::default(), stay: Stay::Long, text: String::new(), points: vec![(1, 2), (3, 4)] },
+            Action::Label { id: "l".into(), x: 1, y: 2, with: None, look: Look::default(), stay: Stay::Long, text: "here".into() },
+            Action::EditText { id: "l".into(), line: 1, text: "changed".into() },
+            Action::MoveMark { id: "l".into(), x: 3, y: 4 },
+            Action::Erase { id: "m".into(), only: false },
+            Action::Restyle { id: "m".into(), look: Look::default() },
+            Action::ShowAgain { id: "r".into() },
+            Action::Reply { near: None, look: Look::default(), stay: Stay::Long, text: "note".into(), finished: false },
+        ];
+        assert!(safe.iter().all(Action::safe_without_thinking), "ordinary input and harmless marks are safe");
+
+        let full_only = [
+            Action::Pause { ms: 100 },
+            Action::Wait { on: WaitFor::User },
+            Action::AskConfirm { what: "send?".into() },
+            Action::SwitchDisplay { screen: 2 },
+            Action::LookBack { pages: vec![1] },
+            Action::LookCloser { part: None },
+            Action::Task { name: Some("task".into()) },
+            Action::TakeNote { text: "note".into() },
+            Action::Reply { near: None, look: Look::default(), stay: Stay::Long, text: "done".into(), finished: true },
+            Action::Erase { id: "all".into(), only: true },
+            Action::Done,
+        ];
+        assert!(full_only.iter().all(|a| !a.safe_without_thinking()), "ending, confirmation, task state, waits and navigation need the full request");
     }
 
     #[test]
