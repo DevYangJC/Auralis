@@ -20,7 +20,8 @@
 - **按名称定位，而非猜测像素。** 模型可以按元素表中的编号（`#N`）引用控件；截图仍是理解布局与状态的视觉兜底。
 - **以自己的节奏开口。** 支持 Live 持续会话、按住说话、终端输入，以及完全基于 DeepSeek 的持续语音实操工作流。
 - **确定的指令不必等模型。** 常见的标签页、浏览历史、撤销重做、缩放与白名单应用命令，直接经过同一套安全执行器完成。
-- **始终由你掌控。** Auralis 使用自己的指针，只在点击的瞬间借用系统指针；你的点击、滚轮或按键都会让它暂停。
+- **始终由你掌控。** Auralis 使用自己的指针，只在点击的瞬间借用系统指针；你的点击、滚轮或按键都会让它暂停，停手片刻后可从新画面接着做，也可以等你下一次开口。
+- **看得见刚刚发生的变化。** 有界内存回放允许模型用 `watch` 查看短暂闪现的提示与界面变化。
 - **先演练，再行动。** 未加 `--execute` 时只展示将要执行的动作，不触碰桌面。
 - **一个桌面控制台。** 桌面应用统一启动、观察、停止并清理持续语音链路；关闭到托盘时继续监听，显式退出才结束整个进程树。还能集中管理 DeepSeek API、OpenAI API、ChatGPT 订阅与自定义兼容渠道，一键切换当前操作模型。
 
@@ -217,13 +218,16 @@ Key 按以下顺序查找：
 
 | 配置项 | 控制内容 |
 |---|---|
+| `[app] proxy` | 跟随 Windows 系统代理、强制直连或使用指定的 HTTP 代理 |
 | `[model] provider` | `openai`、`deepseek` 或自定义 `[provider.<名称>]` |
 | `[model] instant` | 在本地执行精确的整句快捷指令；设为 `false` 可恢复全部交给模型的旧路径 |
+| `[model] film` | 在内存中保留约 20 秒画面变化，供 `watch` 动作回看 |
 | `[provider.*] model`、`effort`、`tier` | 模型 ID、推理强度和服务档位 |
 | `[provider.*] twice`、`plain_after_ms` | DeepSeek 协议渠道的延迟策略：同时竞速两份截图请求，并在请求持续无输出时追加一次无推理回退 |
 | `[provider.*] live` | 设为 `""` 可关闭 Live，改用按住说话 |
 | `[audio] microphone` | 设备名称的一部分；留空使用 Windows 默认设备，`auralis mic` 可测量全部设备 |
 | `[session] ask_first` | 执行不可撤销步骤前先确认 |
+| `[session] go_on_s` | 用户接手后停手多久自动继续；反复接管时指数退避，设为 `0` 则等用户开口 |
 | `[budget] daily_usd`、`total_usd` | 估算费用达到阈值时停止；`0` 表示不限 |
 | `[log] keep_days`、`max_total_mb` | 本地日志保留期与总大小，默认 14 天、200 MB |
 
@@ -403,6 +407,8 @@ plain_after_ms = 0
 
 OpenAI 协议渠道会忽略 `twice` 与 `plain_after_ms`。
 
+旧版本生成的配置可能仍显式包含 `effort = "low"`。为保证兼容，显式值会继续生效；如果你没有主动选择低推理强度，把 DeepSeek 渠道的该行改为 `effort = "none"` 即可使用新的低延迟默认值。
+
 ## 历史性能参考
 
 下表是从 Auralis 更名前的 0.1 代码库延续的历史观测数据，未在 0.2.0 上重新测量，也不计入本次验证结果。样本较小，且服务商的模型、价格和延迟可能变化；这些数字仅用于建立量级认识，使用前请以服务商当前计费为准。
@@ -427,7 +433,7 @@ OpenAI 协议渠道会忽略 `twice` 与 `plain_after_ms`。
 ## 安全
 
 - 不加 `--execute` 时不会发送任何鼠标或键盘输入。
-- 连按两次 `Esc`、点击屏幕顶部停止按钮或按 `Ctrl+C` 会立即停止并释放所有按住键。你的点击、滚轮或按键会暂停任务；单纯移动指针不会。
+- 连按两次 `Esc`、点击屏幕顶部停止按钮或按 `Ctrl+C` 会立即停止并释放所有按住键。你的点击、滚轮或按键会暂停任务；单纯移动指针不会。停手后经过 `go_on_s` 秒（默认 3 秒，反复接管时指数退避），Auralis 会查看新画面并继续；正在说话或把 `go_on_s` 设为 `0` 时则等待指令。
 - `ask_first = true` 会要求模型在发送、删除、付款前调用 `ask_confirm`。这是提示词约束，不是技术层面的硬性边界。
 - UI Automation 读取只针对前台窗口所属的目标进程，且完全只读。密码字段仅以 `secure` 角色和坐标框列出；其名称、值、对话框文本与子树都不会被读取或列入元素表。`type_element` 无条件拒绝密码字段。元素动作在每次输入前重新定位目标，目标过期即拒绝，而不是凭猜测执行。
 - 虽然提示词会声明屏幕文字只是内容而非指令，提示词注入仍可能发生。不要在不可信页面上无人值守运行。
@@ -443,7 +449,7 @@ Auralis 没有项目自有服务器，也没有遥测。数据从你的电脑直
 - **元素表：** 绑定目标自身窗口的只读 UI Automation 数据与截图一起发送给模型。密码字段不带名称或值，密码字段子树不列任何内容。
 - **持续监听：** 每段检测到的语音发送给 DeepSeek ASR，识别文字送入本地 Auralis 进程。监听日志记录文字长度，智能体日志可能记录识别文本。
 
-历史截图只保存在内存中，不会写入磁盘。本地运行日志默认只记录长度而非语音内容；仅当 `[log] text = true` 时记录文本。
+历史截图与 20 秒回放缓冲都只保存在内存中，不会写入磁盘。本地运行日志默认只记录长度而非语音内容；仅当 `[log] text = true` 时记录文本。
 
 ## 已知限制
 
@@ -482,4 +488,4 @@ python tools\third_party.py THIRD-PARTY-LICENSES.txt
 
 ## 许可证
 
-[MIT](LICENSE)。`src/uia.rs` 与 `src/uia_win.rs` 中的 UI Automation 适配工作借鉴了采用 MIT 许可证的 [Freefall](https://github.com/walidboulanouar/freefall)；上游版权与许可声明保留在 [docs/UIA-SAFETY.zh-CN.md](docs/UIA-SAFETY.zh-CN.md)。Auralis 与 OpenAI、DeepSeek 没有关联，也未获其认可；相关产品名称归各自所有者。
+[MIT](LICENSE)。`src/uia.rs` 与 `src/uia_win.rs` 中的 UI Automation 适配工作借鉴了采用 MIT 许可证的 [Freefall](https://github.com/walidboulanouar/freefall)；上游版权与许可声明保留在 [docs/UIA-SAFETY.zh-CN.md](docs/UIA-SAFETY.zh-CN.md)。网络代理、内存画面回放、`watch`、低延迟请求竞速与接管恢复借鉴了采用 MIT 许可证的 [SayHand](https://github.com/Lenfaa/sayhand)；其许可声明保留在 [LICENSE-SAYHAND.txt](LICENSE-SAYHAND.txt)，适配说明见 [docs/SAYHAND-OPTIMIZATIONS.zh-CN.md](docs/SAYHAND-OPTIMIZATIONS.zh-CN.md)。Auralis 与 OpenAI、DeepSeek 没有关联，也未获其认可；相关产品名称归各自所有者。
