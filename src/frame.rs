@@ -397,6 +397,9 @@ impl Calm {
     fn moved_besides(&self, m: &Moved, also: &[bool]) -> bool {
         match m {
             None => true,
+            // A changed display or resolution gives the history a different
+            // square layout. Tile indices no longer describe the same places.
+            Some(t) if t.len() != self.restless.len() => true,
             Some(t) => {
                 let skip = |k: usize| self.restless[k] || also.get(k).copied().unwrap_or(false);
                 t.iter().enumerate().filter(|&(k, _)| !skip(k)).map(|(_, &n)| n as u32).sum::<u32>() > self.threshold
@@ -962,6 +965,32 @@ pub mod tests {
         let (r, n) = st.moving(ms(200)).unwrap();
         assert_eq!((r.x0, r.y0, r.x1, r.y1), (320, 0, 640, 240));
         assert!(n > 10);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn movement_on_a_display_with_another_shape_is_not_compared_by_old_tile_indices() {
+        let calm = Calm { restless: vec![false; 2], threshold: u32::MAX, blind: false };
+        assert!(calm.moved(&Some(vec![1; 80])), "a different tile layout cannot be compared square by square");
+    }
+
+    #[test]
+    fn settling_after_a_display_switch_with_different_resolution_does_not_panic() {
+        let ms = Duration::from_millis;
+        let st = Arc::new(FrameStore::default());
+        st.push(flat(128, 64, 200));
+        let (t, st2) = (Instant::now(), st.clone());
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(ms(30));
+            for i in 0..30 {
+                let mut f = Frame { x: 128, display: 1, ..flat(640, 512, 90) };
+                paint(&mut f, Rect { x0: 0, y0: 0, x1: 600, y1: 400 }, if i % 2 == 0 { 0 } else { 255 });
+                st2.push(f);
+                std::thread::sleep(ms(25));
+            }
+        });
+        assert!(st.settle(t, Settle { first: ms(200), quiet: ms(80), max: ms(1500) }, || false));
+        assert!(t.elapsed() < ms(900), "{:?}", t.elapsed());
         h.join().unwrap();
     }
 
