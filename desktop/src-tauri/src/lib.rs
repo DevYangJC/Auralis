@@ -370,9 +370,9 @@ fn open_chatgpt_login(
             state.paths.engine.display()
         ));
     }
+    let settings_file = settings::load(&state.paths);
     if let Some(id) = activate_profile_id.as_deref() {
-        let settings = settings::load(&state.paths);
-        let profile = settings::find_profile(&settings, id)?;
+        let profile = settings::find_profile(&settings_file, id)?;
         if profile.auth != settings::ProviderAuth::Chatgpt {
             return Err("只有 ChatGPT 订阅渠道可以通过浏览器授权".into());
         }
@@ -380,6 +380,16 @@ fn open_chatgpt_login(
             return Err("该渠道已有可用的 ChatGPT 订阅授权，可以直接切换".into());
         }
     }
+    let login_model = activate_profile_id
+        .as_deref()
+        .and_then(|id| {
+            settings_file
+                .profiles
+                .iter()
+                .find(|profile| profile.id == id)
+        })
+        .map(|profile| profile.model.clone())
+        .unwrap_or_else(|| settings::DEFAULT_OPENAI_MODEL.into());
     let login_generation = {
         let mut login = state
             .login_status
@@ -400,6 +410,23 @@ fn open_chatgpt_login(
         };
         generation
     };
+    let login_config = match write_chatgpt_session_config(
+        &state.paths,
+        &settings_file,
+        &login_model,
+        "desktop.chatgpt-login",
+    ) {
+        Ok(config) => config,
+        Err(error) => {
+            let mut login = state
+                .login_status
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            login.running = false;
+            login.error = Some("无法准备 ChatGPT 登录配置，请重试".into());
+            return Err(error);
+        }
+    };
 
     let before_stamp = settings::chatgpt_credential_path()
         .and_then(|path| std::fs::metadata(path).ok())
@@ -410,6 +437,9 @@ fn open_chatgpt_login(
         command.arg("--new");
     }
     command
+        .args(["--config"])
+        .arg(&login_config)
+        .args(["--provider", "openai", "--auth", "chatgpt"])
         .current_dir(&state.paths.runtime)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -423,6 +453,7 @@ fn open_chatgpt_login(
     let child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
+            let _ = std::fs::remove_file(&login_config);
             let mut login = state
                 .login_status
                 .lock()
@@ -450,6 +481,7 @@ fn open_chatgpt_login(
     let login_pid = state.login_pid.clone();
     std::thread::spawn(move || {
         let output = child.wait_with_output();
+        let _ = std::fs::remove_file(&login_config);
         {
             let mut current_pid = login_pid
                 .lock()
@@ -585,6 +617,125 @@ fn login_failure_message(output: &Result<std::process::Output, std::io::Error>) 
     }
 }
 
+fn chatgpt_session_config(settings: &settings::SettingsFile, model: &str) -> String {
+    let proxy = match settings.proxy_mode {
+        settings::ProxyMode::System => String::new(),
+        settings::ProxyMode::Direct => "none".into(),
+        settings::ProxyMode::Custom => settings.proxy_url.trim().to_string(),
+    };
+    let quote = |value: &str| serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "[app]\nproxy = {}\n\n[model]\nprovider = \"openai\"\n\n[provider.openai]\nauth = \"chatgpt\"\nmodel = {}\nurl = {}\nlive = \"\"\ntranscribe = \"deepseek\"\n",
+        quote(&proxy),
+        quote(model),
+        quote(settings::OPENAI_URL),
+    )
+}
+
+fn write_chatgpt_session_config(
+    paths: &paths::Paths,
+    settings: &settings::SettingsFile,
+    model: &str,
+    prefix: &str,
+) -> Result<std::path::PathBuf, String> {
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let config = paths
+        .runtime
+        .join(format!("{prefix}-{}-{suffix}.toml", std::process::id()));
+    std::fs::write(&config, chatgpt_session_config(settings, model))
+        .map_err(|error| format!("无法准备 ChatGPT 运行配置：{error}"))?;
+    Ok(config)
+}
+
+fn client_proxy_url(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value.starts_with("http://") {
+        Some(value.to_string())
+    } else if value.contains("://") {
+        None
+    } else {
+        Some(format!("http://{value}"))
+    }
+}
+
+fn windows_system_proxy(scheme: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::HKEY_CURRENT_USER;
+
+        let key = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
+            .ok()?;
+        let enabled: u32 = key.get_value("ProxyEnable").ok()?;
+        if enabled == 0 {
+            return None;
+        }
+        let server: String = key.get_value("ProxyServer").ok()?;
+        let want = if scheme.eq_ignore_ascii_case("https") {
+            "https"
+        } else {
+            "http"
+        };
+        let (mut matched, mut bare) = (None, None);
+        for part in server
+            .split(';')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+        {
+            if let Some((name, address)) = part.split_once('=') {
+                if name.trim().eq_ignore_ascii_case(want) {
+                    matched = Some(address.trim().to_string());
+                }
+            } else if bare.is_none() {
+                bare = Some(part.to_string());
+            }
+        }
+        matched.or(bare).and_then(|value| client_proxy_url(&value))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = scheme;
+        None
+    }
+}
+
+fn desktop_proxy_url(settings: &settings::SettingsFile, scheme: &str) -> Option<String> {
+    match settings.proxy_mode {
+        settings::ProxyMode::System => windows_system_proxy(scheme),
+        settings::ProxyMode::Direct => None,
+        settings::ProxyMode::Custom => client_proxy_url(&settings.proxy_url),
+    }
+}
+
+fn connection_client(
+    settings: &settings::SettingsFile,
+    endpoint: &str,
+) -> Result<reqwest::blocking::Client, String> {
+    let scheme = if endpoint.starts_with("https://") {
+        "https"
+    } else {
+        "http"
+    };
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .no_proxy();
+    if let Some(url) = desktop_proxy_url(settings, scheme) {
+        let proxy = reqwest::Proxy::all(&url)
+            .map_err(|_| "网络代理设置不可用，请检查代理地址".to_string())?;
+        builder = builder.proxy(proxy);
+    }
+    builder
+        .build()
+        .map_err(|_| "无法初始化连接测试，请检查代理与系统网络配置".to_string())
+}
+
 fn ensure_switch_ready(
     paths: &paths::Paths,
     child: &listener::SharedChild,
@@ -680,11 +831,11 @@ fn test_profile(
     lock: &Mutex<()>,
     id: Option<&str>,
 ) -> Result<ConnectionResult, String> {
-    let (profile, key) = profile_test_snapshot(paths, lock, id)?;
+    let (file, profile, key) = profile_test_snapshot(paths, lock, id)?;
     if let Some(key) = key {
-        test_api_profile(&profile, &key)
+        test_api_profile(&file, &profile, &key)
     } else {
-        test_chatgpt_profile(paths, &profile)
+        test_chatgpt_profile(paths, &file, &profile)
     }
 }
 
@@ -692,7 +843,14 @@ fn profile_test_snapshot(
     paths: &paths::Paths,
     lock: &Mutex<()>,
     id: Option<&str>,
-) -> Result<(settings::ProviderProfile, Option<String>), String> {
+) -> Result<
+    (
+        settings::SettingsFile,
+        settings::ProviderProfile,
+        Option<String>,
+    ),
+    String,
+> {
     let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
     let file = settings::load(paths);
     let profile = match id {
@@ -704,19 +862,17 @@ fn profile_test_snapshot(
         settings::ProviderAuth::ApiKey => Some(settings::credential_value(paths, &profile)?),
         settings::ProviderAuth::Chatgpt => None,
     };
-    Ok((profile, key))
+    Ok((file, profile, key))
 }
 
 fn test_api_profile(
+    settings_file: &settings::SettingsFile,
     profile: &settings::ProviderProfile,
     key: &str,
 ) -> Result<ConnectionResult, String> {
     let started = std::time::Instant::now();
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|_| "无法初始化连接测试，请检查系统网络配置".to_string())?;
     let endpoint = format!("{}/models", profile.base_url.trim_end_matches('/'));
+    let client = connection_client(settings_file, &endpoint)?;
     let response = client
         .get(endpoint)
         .bearer_auth(key)
@@ -751,6 +907,7 @@ fn test_api_profile(
 
 fn test_chatgpt_profile(
     paths: &paths::Paths,
+    settings_file: &settings::SettingsFile,
     profile: &settings::ProviderProfile,
 ) -> Result<ConnectionResult, String> {
     if !settings::chatgpt_credential_ready() {
@@ -763,20 +920,8 @@ fn test_chatgpt_profile(
     if !paths.engine.is_file() {
         return Err("找不到 Auralis 引擎，无法验证 ChatGPT 登录".into());
     }
-    let suffix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let config = paths.runtime.join(format!(
-        "desktop.chatgpt-test-{}-{suffix}.toml",
-        std::process::id()
-    ));
-    let escaped = profile.model.replace('\\', "\\\\").replace('"', "\\\"");
-    let body = format!(
-        "[model]\nprovider = \"openai\"\n\n[provider.openai]\nauth = \"chatgpt\"\nmodel = \"{escaped}\"\nurl = \"{}\"\nlive = \"\"\ntranscribe = \"deepseek\"\n",
-        settings::OPENAI_URL
-    );
-    std::fs::write(&config, body).map_err(|error| format!("无法准备 ChatGPT 连接测试：{error}"))?;
+    let config =
+        write_chatgpt_session_config(paths, settings_file, &profile.model, "desktop.chatgpt-test")?;
 
     let started = std::time::Instant::now();
     let mut command = Command::new(&paths.engine);
@@ -896,7 +1041,9 @@ mod tests {
     fn connection_errors_do_not_expose_request_details() {
         let mut profile = settings::SettingsFile::default().profiles.remove(1);
         profile.base_url = "https://example.invalid/private-endpoint".into();
-        let error = test_api_profile(&profile, "fixture\rprivate-key").unwrap_err();
+        let mut file = settings::SettingsFile::default();
+        file.proxy_mode = settings::ProxyMode::Direct;
+        let error = test_api_profile(&file, &profile, "fixture\rprivate-key").unwrap_err();
         assert!(!error.contains("private-key"));
         assert!(!error.contains("private-endpoint"));
         assert!(!error.contains("example.invalid"));
@@ -939,12 +1086,45 @@ mod tests {
         std::fs::write(paths.env_file(), "OPENAI_API_KEY=fixture-new-2222\n").unwrap();
         std::fs::write(&paths.settings_file, serde_json::to_vec(&file).unwrap()).unwrap();
         drop(guard);
-        let (profile, key) = worker.join().unwrap();
+        let (file, profile, key) = worker.join().unwrap();
+        assert_eq!(file.active_profile_id, "deepseek");
         assert_eq!(profile.base_url, "https://new.example/v1");
         assert_eq!(
             key.as_deref().map(settings::mask_key),
             Some("••••2222".into())
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn chatgpt_engine_config_uses_the_desktop_proxy_and_safely_quotes_values() {
+        let mut file = settings::SettingsFile::default();
+        file.proxy_mode = settings::ProxyMode::Custom;
+        file.proxy_url = "http://127.0.0.1:7890".into();
+        let config = chatgpt_session_config(&file, "model\"quoted");
+        assert!(config.contains("[app]\nproxy = \"http://127.0.0.1:7890\"\n"));
+        assert!(config.contains("model = \"model\\\"quoted\"\n"));
+        assert!(config.contains("[provider.openai]\nauth = \"chatgpt\"\n"));
+
+        file.proxy_mode = settings::ProxyMode::Direct;
+        assert!(chatgpt_session_config(&file, "model").contains("proxy = \"none\"\n"));
+        file.proxy_mode = settings::ProxyMode::System;
+        assert!(chatgpt_session_config(&file, "model").contains("proxy = \"\"\n"));
+    }
+
+    #[test]
+    fn connection_test_proxy_mode_is_explicit() {
+        let mut file = settings::SettingsFile::default();
+        file.proxy_mode = settings::ProxyMode::Direct;
+        assert_eq!(desktop_proxy_url(&file, "https"), None);
+
+        file.proxy_mode = settings::ProxyMode::Custom;
+        file.proxy_url = "127.0.0.1:7890".into();
+        assert_eq!(
+            desktop_proxy_url(&file, "https").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        file.proxy_url = "https://unsupported.example".into();
+        assert_eq!(desktop_proxy_url(&file, "https"), None);
     }
 }

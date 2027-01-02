@@ -925,7 +925,7 @@ function SettingsView({
             <div className="settings-subgroup">
               <div className="subgroup-title">
                 <strong>网络代理</strong>
-                <span>操作模型、ChatGPT 授权与实时对话使用此路由；DeepSeek ASR 转写单独连接。</span>
+                <span>操作模型、ChatGPT 授权回连与实时对话使用此路由；浏览器页面与 DeepSeek ASR 转写继续使用各自连接设置。</span>
               </div>
               <div className="proxy-choice" role="group" aria-label="网络代理模式">
                 {proxyModes.map(({ id, label, detail }) => (
